@@ -1,0 +1,70 @@
+# Droslither
+
+This repository contains the independently written macOS application source and build instructions. The local bridge that includes FlySim implementation code is maintained outside this repository. To build from this checkout, obtain or implement the local bridge with permission to use it, place its `BrainBridge.c` and `BrainBridge.h` in `src/` or set `DROSLITHER_BRIDGE_DIR` to their containing directory, then follow the installation instructions below. The bridge imports FlySim's C API and exposes `droslither_reset` and `droslither_spikes_in_last_tick` to Swift. The build fetches FlySim and FlyWire data from their upstream locations. FlySim, © 2026 Epromfoundry, Inc., is distributed separately under its educational license. FlyWire release data is CC BY-NC 4.0. [FlySim license](https://github.com/mikewolak/flysim/blob/fcd871e28956d58b7246bd69a9833a5b9a8a1a43/LICENSE) · [FlyWire guidelines](https://flywire.ai/guidelines)
+
+Локальное приложение macOS для эксперимента с FlyWire. Игра работает в отдельном окне Safari. Droslither захватывает отмеченный прямоугольник, стимулирует модель по видимым объектам и преобразует активность нисходящих нейронов в команды мыши.
+
+## 0.4 changes
+
+- The brain panel draws the SceneKit point cloud directly in AppKit. Baseline geometry stays visible at rest and during a pause. Live highlights use the controlling FlySim instance's firing rates. Drag to rotate, scroll or pinch to zoom, and double-click to fit.
+- The preview's **Разметка** toggle controls diagnostic markings. Green circles show ordinary food, yellow circles show higher estimated value, and dashed mint rings show clusters. Blue and orange masks show player and foreign bodies, red shows the boundary, and gray shows masked HUD or uncertain shapes.
+- The optional `perception` object in `config.json` accepts `hud` as top-left normalized rectangles `[x, y, width, height]`, `foodValueScale` (default 1), and `foodSensitivity` (default 1.45). The defaults mask the leaderboard, minimap, and lower-left score. Food value estimates combine apparent size relative to the head with local contrast. Clusters summarize the underlying detections once. The estimate is relative and has no score units.
+- Left/right LC10a stimulation uses food value, confidence, and proximity. Static body and boundary occupancy and observed approach contribute to LPLC2 input. Coherent displacement of visible particles estimates scene motion for T4a. The motor outputs remain DNa12 and DNp01. The latter uses a low-pass signal and a short threshold dwell before boosting. These are engineered interfaces for the game, and LC10a is a visual-pursuit pathway. [Ribeiro et al., Cell (2018)](https://pubmed.ncbi.nlm.nih.gov/30033367/)
+- The existing launch and calibration workflow applies. The same safety test is required after changing the signed build. Use a normal Safari window and a calibrated rectangle wholly inside the game. For local checks, `./run.sh --vision-probe` exercises perception and coordinates, and `./run.sh --display-probe` tests the real application panel without arming control.
+
+## Запуск
+
+Откройте `Droslither.app` или выполните `./run.sh`. Для установки из исходников выполните `./setup.sh`. Установка рассчитана на Apple Silicon, macOS 15 или новее, Command Line Tools, Git, curl, uv и Python 3.11. Пакеты Python закреплены в `requirements.txt`, FlySim — на коммите, указанном в `setup.sh`. Установленное приложение использует системные библиотеки macOS и подготовленные данные. Для его запуска сеть нужна только Safari.
+
+В окне приложения нажмите **Разрешения macOS**. В настройках **Конфиденциальность и безопасность** разрешите Droslither запись экрана, универсальный доступ и мониторинг ввода. Перезапустите приложение. Подготовьте отдельное окно Safari с игрой, по возможности с одной вкладкой. На одном экране разместите Safari и Droslither в одном рабочем пространстве. На двух мониторах поместите окно игры целиком на одном из них. После пересборки macOS может потребовать заново добавить Droslither в каждый из трёх разделов.
+
+## Первый запуск игры
+
+1. Нажмите **Проверка мыши** и оставьте указатель в покое на две секунды. В синем окне приложение проверяет нажатие и отпускание кнопки по таймеру. После сообщения об успешной проверке нажмите **Ctrl+Option+S**, чтобы подтвердить действие аварийной клавиши. Проверка сохраняется для этой сборки. Калибровка и тест также доступны через меню **Сеанс**.
+2. Выберите игровое окно Safari и нажмите **Калибровать**. В Safari наведите курсор чуть внутрь верхнего левого угла игрового поля, нажмите **Ctrl+Option+1**, затем укажите нижний правый угол через **Ctrl+Option+2**. Оставьте панели Safari и macOS за границей области.
+3. Начните партию вручную. Наведите указатель на цветную часть головы рядом с глазами и нажмите **Ctrl+Option+3**. Этот образец можно также снять щелчком по голове в предпросмотре. Бирюзовая отметка показывает распознанную голову, жёлтая — короткое сопровождение при частичном перекрытии. Розовая линия показывает рассчитанное направление. Статус «Курсор подтверждён» и счётчик «Мышь» появляются после сверки положения системного курсора.
+4. Нажмите **Начать** и за четыре секунды переключитесь в игру. Можно запустить отсчёт прямо в активном Safari через Ctrl+Option+R. Двигайте курсор вручную в любой момент, чтобы поставить управление на паузу. Образец головы и область сохраняются, пока геометрия окна остаётся прежней. Ускорение включается отдельным флажком.
+5. Следующую партию начинайте вручную и снова подтверждайте управление. При смене размера, монитора, масштаба браузера или внешнего вида игры обновите калибровку. Если у новой змеи другой цвет, снимите новый образец головы.
+
+| Клавиши | Действие |
+| --- | --- |
+| Ctrl+Option+P | Пауза |
+| Ctrl+Option+R | Продолжить с обратным отсчётом |
+| Ctrl+Option+S | Аварийная остановка |
+| Ctrl+Option+Q | Завершить приложение |
+| Ctrl+Option+1 / 2 | Углы игровой области |
+| Ctrl+Option+3 | Образец цвета головы |
+| Cmd+Q | Завершить приложение, когда активно его окно |
+
+Если браузер или macOS перехватывают сочетание, движение физической мыши также отключает автономное управление. Для повторной передачи управления требуется явная команда. В окне 3D зажмите мышь для вращения и прокрутите для масштабирования. Флажок «3D-визуализация» отключает обновление облака.
+
+## Происхождение модели
+
+Используется FlyWire FAFB v783 и полная опубликованная таблица связей Princeton без нижнего порога на число синапсов. Строки по нейропилям суммируются на уровне направленной пары нейронов. FlySim использует LIF с шагом 1 мс и весами, пропорциональными числу синапсов. Знак задаёт аннотация главного медиатора пресинаптического нейрона. Связи с неизвестными или модулирующими медиаторами сохранены в таблице с нулевым весом. В сборке 139 255 нейронов, 19 773 733 направленные пары и 76 944 499 синапсов. Вес 2 684 590 пар равен нулю. Точные счётчики и SHA-256 входов записаны в `Droslither.app/Contents/Resources/flywire.json`.
+
+Отмеченные координаты FlyWire соединены с вычислительными рядами по `root_id`. На экране показана выборка реальных отмеченных точек, которые могут лежать вне сомы. Цвет обновляется по частоте импульсов того же экземпляра FlySim, чей выход задаёт поворот и ускорение. В аннотациях, совпадающих с корневыми ID v783, метки LPLC2 и DNa02 взяты из поля `hemibrain_type`. Схема стимуляции LC10a, LPLC2 и T4a и привязка выхода DNa12/DNp01 к курсору — параметры демонстрации. Их можно менять в `config.json` с последующим перезапуском.
+
+Ограничения: распознавание рассчитано на игру с камерой около головы, различимыми глазами и цветным телом. Оценки плотности объектов, приближения и границы приблизительны. Автоматический перезапуск партии отсутствует. Проверка в `./run.sh --probe` выполняется без системных событий мыши, а `./run.sh --mouse-probe` проверяет правила ограничений координат и срока действия команд.
+
+- Коннектом и аннотации. [FlyWire FAFB v783](https://codex.flywire.ai/api/download), [Dorkenwald et al.](https://doi.org/10.1038/s41586-024-07558-y), [Schlegel et al.](https://doi.org/10.1038/s41586-024-07686-5)
+- Модель и движок. [Shiu et al.](https://doi.org/10.1038/s41586-024-07763-9), [FlySim, © 2026 Epromfoundry, Inc.](https://github.com/mikewolak/flysim/blob/fcd871e28956d58b7246bd69a9833a5b9a8a1a43/LICENSE)
+
+## Выбор компонентов
+
+| Кандидат | Применимость |
+| --- | --- |
+| [FlySim](https://github.com/mikewolak/flysim) | Native C и Metal, шаги и нейронные группы через C API. Используется локально для некоммерческой демонстрации по учебной лицензии. |
+| [Drosophila_brain_model](https://github.com/philshiu/Drosophila_brain_model), [drosophila-brain-mlx](https://github.com/Kisame76/drosophila-brain-mlx) | MIT. Brian2 — научная основа. Порт MLX оптимизирован на Apple Silicon и поддерживает готовые пакеты FAFB v630 и MaleCNS. |
+| [charbelkassab/flybrain-snake](https://github.com/charbelkassab/flybrain-snake), [bugrax/flybrain-snake](https://github.com/bugrax/flybrain-snake) | MIT. Примеры сенсомоторной привязки для MaleCNS. Первый проект использует полный MaleCNS, второй использует его подграф. |
+| [fly-brain-sim](https://github.com/kornel77777/fly-brain-sim) | MIT. 3D-просмотр v783 в браузере. Для режимов с полными скелетами нужны дополнительные крупные файлы. Проверенная ревизия аннотаций v783 совпадает со всеми ID FAFB. |
+| [fly-brain-vis](https://github.com/rndlabsoy/fly-brain-vis) | Унаследованная GPLv2. Инструмент для пространственного показа записанных импульсов. Первая загрузка координат через API требует токен FlyWire. |
+
+Данные Codex распространяются по [CC BY-NC 4.0](https://flywire.ai/guidelines). Выбранная опубликованная таблица пар Princeton не содержит аутапсов. Droslither сохраняет каждую направленную пару этой таблицы, включая пары с единичными синапсами.
+
+## 0.4.1
+
+The installed window was checked with the brain and game preview visible together. The brain draws through its own clipped pane, and the **Сеанс → Проверка 3D** command stimulates the real model with mouse control off. The glow stays visible on pause.
+
+The control loop checks for a fresh frame at 60 Hz with capture still capped at 30 FPS. Preview pixels are copied on a separate queue. The full capture area and connectome remain in use. Gameplay throughput was not remeasured before closing out this version. The striped-body, nearby-food, boundary and mouse-gate probes passed.
+
+**Сеанс → Журнал JSONL** enables an optional local log at `~/Library/Logs/Droslither/telemetry.jsonl`, sampled every 750 ms. In each record, `perceptionLive` and `neuralLive` indicate whether the corresponding timestamped sample is current. Neural spike count refers to the final 1 ms simulation tick of its batch. Left and right rates are in Hz. Logging was compiled but was not tested in a live game.

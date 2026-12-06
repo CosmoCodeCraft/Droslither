@@ -1,0 +1,16 @@
+{
+  "foodType": "LC10a",
+  "threatType": "LPLC2",
+  "flowType": "T4a",
+  "turnType": "DNa12",
+  "escapeType": "DNp01",
+  "foodHz": 104,
+  "threatHz": 125,
+  "flowHz": 35,
+  "turnGain": 0.07,
+  "escapeGain": 0.04,
+  "boostOnHz": 18,
+  "boostOffHz": 9,
+  "mouseInset": 15,
+  "headSearchRadius": 0.2
+}

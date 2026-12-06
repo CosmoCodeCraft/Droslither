@@ -1,0 +1,542 @@
+import CoreGraphics
+import CoreImage
+import CoreVideo
+import ImageIO
+import simd
+
+struct VisionReading {
+    let head: SIMD2<Float>?
+    let forward: SIMD2<Float>?
+    let tracked: Bool
+    let world: WorldFrame
+    let hud: [CGRect]
+    let scale: Float
+    let foodBySide, foreignBySide, boundaryBySide, loomingBySide: SIMD2<Float>
+    let drive: Drive
+    let menu: Bool
+    let width, height: Int
+
+    func cursor(_ angle: Float, target: Target) -> CGPoint? {
+        guard let head, let forward else { return nil }
+        let yaw = angle * 0.74
+        let dir = SIMD2(forward.x * cos(yaw) - forward.y * sin(yaw),
+                        forward.x * sin(yaw) + forward.y * cos(yaw))
+        let start = CGPoint(x: target.crop.minX + Double(head.x) / Double(width) * target.crop.width,
+                            y: target.crop.minY + Double(head.y) / Double(height) * target.crop.height)
+        let safe = target.safe.insetBy(dx: 3, dy: 3)
+        guard safe.contains(start) else { return nil }
+        // Shorten along the neural bearing near the margin, preserving direction.
+        let x = Double(dir.x) * target.crop.width / Double(width)
+        let y = Double(dir.y) * target.crop.height / Double(height)
+        let rayX = x > 0 ? (safe.maxX - start.x) / x : x < 0 ? (safe.minX - start.x) / x : .infinity
+        let rayY = y > 0 ? (safe.maxY - start.y) / y : y < 0 ? (safe.minY - start.y) / y : .infinity
+        let distance = min(72, rayX * 0.96, rayY * 0.96)
+        guard distance >= 7 else { return nil }
+        return CGPoint(x: start.x + x * distance, y: start.y + y * distance)
+    }
+}
+
+// Image analysis and calibration run on the same serial processing queue.
+final class Vision: @unchecked Sendable {
+    private var previousHead: SIMD2<Float>?
+    private var previousDirection: SIMD2<Float>?
+    private var lastEyeTime: Double?
+    private var lastEyeSpacing: Float?
+    private var bodyWidth: Float?
+    private struct Observation {
+        let time: Double
+        let size: CGSize
+        let head: SIMD2<Float>
+        let world: WorldFrame
+    }
+
+    private var prior: Observation?
+    private var lastSize: CGSize?
+    private var hudCache: (CGSize, [CGRect], [UInt8])?
+    private var playerColor: SIMD3<Int32>?
+    private var expectedCenter = SIMD2<Float>(0.5, 0.5)
+    private let radius: Double
+    private let settings: PerceptionSettings
+
+    init(radius: Double, settings: PerceptionSettings = PerceptionSettings()) {
+        self.radius = radius
+        self.settings = settings
+    }
+
+    func reset(keepCalibration: Bool = true) {
+        previousHead = nil
+        previousDirection = nil
+        lastEyeTime = nil
+        lastEyeSpacing = nil
+        bodyWidth = nil
+        prior = nil
+        lastSize = nil
+        if !keepCalibration { playerColor = nil; expectedCenter = SIMD2(0.5, 0.5) }
+    }
+
+    func calibrate(image: CVPixelBuffer, at point: CGPoint) {
+        let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let raw = CVPixelBufferGetBaseAddress(image) else { return }
+        let x = min(width - 1, max(0, Int(point.x * Double(width))))
+        let y = min(height - 1, max(0, Int(point.y * Double(height))))
+        let raster = Raster(width: width, height: height, stride: CVPixelBufferGetBytesPerRow(image),
+                            bytes: raw.assumingMemoryBound(to: UInt8.self))
+        let pixels = (-2...2).flatMap { dy in
+            (-2...2).compactMap { dx in raster.index(SIMD2(Float(x + dx), Float(y + dy))).map(raster.color) }
+        }
+        let colorful = pixels.filter { $0.max() > 65 && $0.max() - $0.min() > 18 }
+        let samples = colorful.isEmpty ? pixels : colorful
+        guard !samples.isEmpty else { return }
+        let channels: [Int32] = (0..<3).map { channel in
+            Int32(samples.map { $0[channel] }.sorted()[samples.count / 2])
+        }
+        let rgb = SIMD3(channels[0], channels[1], channels[2])
+        guard rgb.max() > 65 else { return }
+        playerColor = rgb
+        expectedCenter = SIMD2(Float(point.x), Float(point.y))
+        reset()
+    }
+
+    var calibrated: Bool { playerColor != nil }
+
+    func analyze(_ image: CVPixelBuffer, time: Double = monotonic()) -> VisionReading? {
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let raw = CVPixelBufferGetBaseAddress(image) else { return nil }
+        let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
+        guard width >= 16, height >= 16 else { return nil }
+        let size = CGSize(width: width, height: height)
+        if let lastSize, lastSize != size { reset() }
+        lastSize = size
+        let (hudRects, hud) = exclusions(for: size)
+        let raster = Raster(width: width, height: height, stride: CVPixelBufferGetBytesPerRow(image),
+                            bytes: raw.assumingMemoryBound(to: UInt8.self))
+        let mid = expectedCenter * SIMD2(Float(width), Float(height))
+        let side = Float(min(width, height))
+        let headRadius = max(side * 0.07, Float(radius) * side)
+        var eyeMask = hud.map { _ in UInt8(0) }
+        for y in 1..<(height - 1) {
+            for x in 1..<(width - 1) {
+                let i = y * width + x
+                guard hud[i] == 0 else { continue }
+                let c = raster.color(i)
+                if c.min() > 137 && c.max() - c.min() < 75 { eyeMask[i] = 1 }
+            }
+        }
+        let (white, _) = raster.components(eyeMask)
+        let eyeMin = max(2.0, side * 0.004)
+        let eyeMax = min(58, side * 0.14)
+        var pupilMask = [UInt8](repeating: 0, count: eyeMask.count)
+        let range = Int(headRadius.rounded(.up)) + 4
+        let lx = max(3, Int(mid.x) - range), rx = min(width - 3, Int(mid.x) + range)
+        let ly = max(3, Int(mid.y) - range), ry = min(height - 3, Int(mid.y) + range)
+        // Eyewhites blend into pale skins. Small dark pupils and a bright rim
+        // preserve the two-eye cue when the white components have merged.
+        if lx < rx, ly < ry {
+            for y in ly..<ry {
+                for x in lx..<rx {
+                    let i = y * width + x
+                    guard hud[i] == 0, raster.color(i).max() < 96 else { continue }
+                    let around = [i - 2, i + 2, i - width * 2, i + width * 2,
+                                  i - width - 1, i - width + 1, i + width - 1, i + width + 1]
+                    var bright = 0
+                    for sample in around where eyeMask[sample] != 0 { bright += 1 }
+                    if bright >= 2 { pupilMask[i] = 1 }
+                }
+            }
+        }
+        let (pupils, _) = raster.components(pupilMask)
+        let eyeCandidates = (white.map { (region: $0, dark: false) } + pupils.map { (region: $0, dark: true) })
+            .filter {
+                $0.region.area >= ($0.dark ? 1 : 2) && $0.region.longSide <= eyeMax * ($0.dark ? 0.5 : 0.9)
+                    && $0.region.fill >= 0.30 && simd_distance(mid, $0.region.center) < headRadius
+            }.sorted {
+                simd_distance_squared(previousHead ?? mid, $0.region.center) <
+                    simd_distance_squared(previousHead ?? mid, $1.region.center)
+            }.prefix(80)
+        func color(_ x: Int, _ y: Int) -> SIMD3<Int32> { SIMD3<Int32>(raster.color(y * width + x)) }
+        func matchesPlayer(_ c: SIMD3<Int32>) -> Bool {
+            guard c.max() > 72 else { return false }
+            guard let playerColor else { return c.max() >= 110 && c.max() - c.min() > 29 }
+            let a = SIMD3<Float>(c), b = SIMD3<Float>(playerColor)
+            return simd_distance(a / max(1, a.max()), b / max(1, b.max())) < 0.36
+                && simd_distance(a, b) < 185
+        }
+        var selected: (head: SIMD2<Float>, facing: SIMD2<Float>, spacing: Float, score: Float)?
+        do {
+            for (i, first) in eyeCandidates.enumerated() {
+                for second in eyeCandidates.dropFirst(i + 1) where first.dark == second.dark {
+                    let a = first.region, b = second.region
+                    let d = simd_distance(a.center, b.center)
+                    guard d >= eyeMin, d <= eyeMax, max(a.longSide, b.longSide) <= d * 1.18,
+                          Float(min(a.area, b.area)) / Float(max(a.area, b.area)) > 0.22 else { continue }
+                    let middle = (a.center + b.center) / 2
+                    let side = (b.center - a.center) / d
+                    let axis = SIMD2(-side.y, side.x)
+                    func sampleBody(_ direction: Float) -> Int {
+                        var support = 0
+                        for scale: Float in [0.25, 0.54, 0.86, 1.15] {
+                            for lateral: Float in [-0.28, 0, 0.28] {
+                                let p = middle + (axis * direction * scale + side * lateral) * d
+                                let x = min(width - 1, max(0, Int(p.x))), y = min(height - 1, max(0, Int(p.y)))
+                                if hud[y * width + x] == 0 && matchesPlayer(color(x, y)) { support += 1 }
+                            }
+                        }
+                        return support
+                    }
+                    let plus = sampleBody(1), minus = sampleBody(-1)
+                    let difference = abs(plus - minus)
+                    guard max(plus, minus) >= 4, difference > 0 || previousDirection != nil else { continue }
+                    var facing = plus >= minus ? -axis : axis
+                    if let previousDirection, difference <= 3, simd_dot(facing, previousDirection) < 0 {
+                        facing = -facing
+                    }
+                    let head = middle - facing * d * 0.26
+                    let proximity = simd_distance(head, previousHead ?? mid)
+                    let angular = previousDirection.map { simd_dot(facing, $0) * 4 } ?? 0
+                    let spacing = lastEyeSpacing.map { abs(d - $0) * 0.43 } ?? 0
+                    let score = Float(max(plus, minus)) * 1.45 + Float(difference) * 0.7
+                        - proximity / max(3, d) * 2.8 + angular - spacing + (first.dark ? 1.8 : 0)
+                    if score > (selected?.score ?? -.infinity) { selected = (head, facing, d, score) }
+                }
+            }
+        }
+        var head: SIMD2<Float>?
+        var direction: SIMD2<Float>?
+        var tracked = false
+        if let match = selected {
+            let continuous = lastEyeTime.map { time - $0 < 0.22 } ?? false
+            if continuous, let previousHead, let previousDirection {
+                head = previousHead + (match.head - previousHead) * 0.62
+                let cross = previousDirection.x * match.facing.y - previousDirection.y * match.facing.x
+                let difference = atan2(cross, simd_dot(previousDirection, match.facing))
+                let angle = min(0.35, max(-0.35, difference * 0.68))
+                direction = SIMD2(previousDirection.x * cos(angle) - previousDirection.y * sin(angle),
+                                  previousDirection.x * sin(angle) + previousDirection.y * cos(angle))
+                lastEyeSpacing = (lastEyeSpacing ?? match.spacing) * 0.72 + match.spacing * 0.28
+            } else {
+                head = match.head
+                direction = match.facing
+                lastEyeSpacing = match.spacing
+            }
+            lastEyeTime = time
+        } else if let previousHead, let previousDirection, let lastEyeTime, let lastEyeSpacing,
+                  time - lastEyeTime < 0.22 {
+            // Briefly keep tracking when an eye merges with another bright component.
+            // Continue only if the current frame still shows both eye-like and body-color evidence.
+            let reach = max(4, lastEyeSpacing * 1.65)
+            let nearEye = eyeCandidates.contains {
+                simd_distance($0.region.center, previousHead) < reach && $0.region.longSide <= lastEyeSpacing * 1.3
+            }
+            var colored = 0
+            for offset: Float in [0.20, 0.48, 0.75, 1.03] {
+                let rear = previousHead - previousDirection * lastEyeSpacing * offset
+                let transverse = SIMD2(-previousDirection.y, previousDirection.x)
+                for side: Float in [-0.33, 0, 0.33] {
+                    let sample = rear + transverse * lastEyeSpacing * side
+                    let x = min(width - 1, max(0, Int(sample.x))), y = min(height - 1, max(0, Int(sample.y)))
+                    if matchesPlayer(color(x, y)) { colored += 1 }
+                }
+            }
+            if nearEye && colored >= 4 {
+                head = previousHead
+                direction = previousDirection
+                tracked = true
+            }
+        }
+        if let head, let direction {
+            previousHead = head
+            previousDirection = direction
+        } else if let lastEyeTime, time - lastEyeTime >= 0.22 {
+            previousHead = nil
+            previousDirection = nil
+            lastEyeSpacing = nil
+        }
+        if let head, let direction, let spacing = lastEyeSpacing, !tracked {
+            let normal = SIMD2(-direction.y, direction.x)
+            let limit = max(3, Int(spacing * 1.55))
+            var widths: [Float] = []
+            for amount: Float in [0.45, 0.75, 1.03] {
+                let center = head - direction * spacing * amount
+                guard let i = raster.index(center), hud[i] == 0,
+                      matchesPlayer(SIMD3<Int32>(raster.color(i))) else { continue }
+                let reference = raster.color(i)
+                var crossSection = 1
+                for sign: Float in [-1, 1] {
+                    for step in 1...limit {
+                        guard let p = raster.index(center + normal * (Float(step) * sign)), hud[p] == 0 else { break }
+                        let pixel = raster.color(p)
+                        let similar = simd_distance(pixel / max(1, pixel.max()), reference / max(1, reference.max())) < 0.21
+                        guard similar, pixel.max() >= max(66, reference.max() * 0.46) else { break }
+                        crossSection += 1
+                    }
+                }
+                if crossSection > 3 { widths.append(Float(crossSection)) }
+            }
+            if !widths.isEmpty {
+                let width = widths.sorted()[widths.count / 2]
+                bodyWidth = bodyWidth.map { 0.68 * $0 + 0.32 * width } ?? width
+            }
+        }
+        let scale = max(3.8, bodyWidth ?? (lastEyeSpacing ?? max(4, side * 0.016)) * 1.45)
+        let world = raster.world(hud: hud, scale: scale, head: head, direction: direction, eyes: white, settings: settings)
+        let old = prior.flatMap { time > $0.time && time - $0.time < 0.17 && $0.size == size ? $0 : nil }
+        var drive = Drive()
+        var food = SIMD2<Float>.zero
+        var foreign = SIMD2<Float>.zero
+        var boundary = SIMD2<Float>.zero
+        var looming = SIMD2<Float>.zero
+        if let head, let direction {
+            let motion = old.flatMap { cameraShift(before: $0.world.food, now: world.food, scale: scale) }
+            prior = Observation(time: time, size: size, head: head, world: world)
+            let worldSize = Float(min(width, height))
+            let foodReach = min(worldSize * 0.52, max(scale * 12, worldSize * 0.18))
+            let threatReach = min(worldSize * 0.55, max(scale * 8, worldSize * 0.14))
+            func project(_ point: SIMD2<Float>, reach: Float) -> (weight: Float, side: SIMD2<Float>) {
+                let delta = point - head
+                let length = simd_length(delta)
+                guard length > 1, length < reach else { return (0, .zero) }
+                let vector = delta / length
+                let front = simd_dot(vector, direction)
+                let lateral = direction.x * vector.y - direction.y * vector.x
+                let pan = min(1, max(-1, lateral * 1.3))
+                let weight = (1 - length / reach) * max(0, front * 0.77 + 0.35)
+                return (weight, SIMD2(0.5 - pan * 0.5, 0.5 + pan * 0.5))
+            }
+            for particle in world.food {
+                let hit = project(particle.position, reach: foodReach)
+                food += hit.side * hit.side * (hit.weight * particle.relativeValue * particle.confidence)
+            }
+            // Compress the symmetric component before saturation to preserve left/right contrast.
+            let shared = min(food.x, food.y)
+            let directional = simd_max(.zero, food - SIMD2(repeating: shared * 0.83))
+            func compress(_ value: Float) -> Float { 1 - exp(-settings.foodSensitivity * value) }
+            drive.food = SIMD2(compress(directional.x), compress(directional.y))
+
+            func occupied(_ points: [SIMD2<Float>], priorPoints: [SIMD2<Float>], compensate: Bool) -> SIMD2<Float> {
+                var occupancy = SIMD2<Float>.zero
+                for point in points {
+                    let hit = project(point, reach: threatReach)
+                    occupancy = simd_max(occupancy, hit.side * hit.weight)
+                    guard let old, let motion, !priorPoints.isEmpty else { continue }
+                    let projected = point - motion
+                    guard let preceding = priorPoints.min(by: {
+                        simd_distance_squared($0, projected) < simd_distance_squared($1, projected)
+                    }), simd_distance(preceding, projected) < scale * 1.55 else { continue }
+                    // Foreign motion is measured after camera translation. A boundary's
+                    // approach is a real change in player-relative clearance.
+                    let from = compensate ? preceding + motion : preceding
+                    let oldHead = compensate ? head : old.head
+                    let gain = simd_distance(from, oldHead) - simd_distance(point, head)
+                    let closing = min(1, max(0, gain / (scale * 0.28) - 0.18))
+                    looming = simd_max(looming, hit.side * (hit.weight * closing))
+                }
+                return occupancy
+            }
+            foreign = occupied(world.foreign.sectors, priorPoints: old?.world.foreign.sectors ?? [], compensate: true)
+            boundary = occupied(world.boundary.sectors, priorPoints: old?.world.boundary.sectors ?? [], compensate: false)
+            // Static occupancy is a weaker engineered input; measured approach adds a phasic contribution.
+            let proximity = simd_max(foreign, boundary)
+            drive.threat = simd_min(SIMD2(repeating: 1), proximity * 0.63 + looming * 0.78)
+            if let motion {
+                let lateral = direction.x * motion.y - direction.y * motion.x
+                let intensity = min(0.64, simd_length(motion) / max(5, scale) * 1.1)
+                let pan = min(1, max(-1, lateral / max(2, scale * 0.52)))
+                drive.flow = SIMD2(0.5 - pan * 0.5, 0.5 + pan * 0.5) * intensity
+            }
+        } else {
+            prior = nil
+        }
+        let centerMarks = white.filter { simd_distance($0.center, mid) < headRadius * 0.8 && $0.area >= 6 }.count
+        return VisionReading(head: head, forward: direction, tracked: tracked, world: world, hud: hudRects,
+                             scale: scale, foodBySide: food, foreignBySide: foreign,
+                             boundaryBySide: boundary, loomingBySide: looming, drive: drive,
+                             menu: head == nil && centerMarks > 9, width: width, height: height)
+    }
+
+    private func exclusions(for size: CGSize) -> ([CGRect], [UInt8]) {
+        if let (cachedSize, rects, mask) = hudCache, cachedSize == size { return (rects, mask) }
+        let w = Int(size.width), h = Int(size.height)
+        let rects = settings.hud.map { b in
+            CGRect(x: CGFloat(b[0]) * size.width, y: CGFloat(b[1]) * size.height,
+                   width: CGFloat(b[2]) * size.width, height: CGFloat(b[3]) * size.height)
+                .integral.intersection(CGRect(origin: .zero, size: size))
+        }.filter { !$0.isNull && !$0.isEmpty }
+        var mask = [UInt8](repeating: 0, count: w * h)
+        for b in rects {
+            for y in Int(b.minY)..<Int(b.maxY) {
+                for x in Int(b.minX)..<Int(b.maxX) { mask[y * w + x] = 1 }
+            }
+        }
+        hudCache = (size, rects, mask)
+        return (rects, mask)
+    }
+
+    private func cameraShift(before: [FoodParticle], now: [FoodParticle], scale: Float) -> SIMD2<Float>? {
+        guard before.count >= 4, now.count >= 4 else { return nil }
+        let radius = max(4, scale * 1.1)
+        let bucket = max(1.2, scale * 0.18)
+        var votes: [SIMD2<Int32>: (Int, SIMD2<Float>)] = [:]
+        for a in now.prefix(140) {
+            for b in before.prefix(150) {
+                let movement = a.position - b.position
+                guard simd_length_squared(movement) < radius * radius,
+                      abs(a.diameter - b.diameter) < max(2, a.diameter * 0.55) else { continue }
+                let key = SIMD2(Int32((movement.x / bucket).rounded()), Int32((movement.y / bucket).rounded()))
+                let old = votes[key] ?? (0, .zero)
+                votes[key] = (old.0 + 1, old.1 + movement)
+            }
+        }
+        guard let best = votes.values.max(by: { $0.0 < $1.0 }),
+              best.0 >= max(4, min(now.count, before.count, 140) / 7) else { return nil }
+        return best.1 / Float(best.0)
+    }
+}
+
+func visionProbe() throws {
+    let width = 640, height = 360
+    var stored: CVPixelBuffer?
+    guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &stored) == kCVReturnSuccess,
+          let image = stored else { throw Failure("Не удалось выделить тестовый кадр.") }
+    CVPixelBufferLockBaseAddress(image, [])
+    guard let raw = CVPixelBufferGetBaseAddress(image) else {
+        CVPixelBufferUnlockBaseAddress(image, [])
+        throw Failure("Нет адреса тестового кадра.")
+    }
+    let pixels = raw.assumingMemoryBound(to: UInt8.self)
+    let row = CVPixelBufferGetBytesPerRow(image)
+    memset(pixels, 0, row * height)
+    func paint(_ x: Int, _ y: Int, _ r: Int, _ bgr: SIMD3<UInt8>) {
+        for dy in -r...r {
+            for dx in -r...r where dx * dx + dy * dy <= r * r {
+                let index = (y + dy) * row + (x + dx) * 4
+                pixels[index] = bgr.x
+                pixels[index + 1] = bgr.y
+                pixels[index + 2] = bgr.z
+                pixels[index + 3] = 255
+            }
+        }
+    }
+    paint(306, 180, 18, SIMD3(220, 36, 150))
+    paint(287, 180, 15, SIMD3(220, 36, 150))
+    paint(315, 173, 4, SIMD3(repeating: 243))
+    paint(315, 187, 4, SIMD3(repeating: 243))
+    paint(363, 146, 3, SIMD3(68, 221, 68))
+    paint(378, 151, 10, SIMD3(68, 221, 68))
+    paint(387, 129, 4, SIMD3(68, 221, 68))
+    for y in stride(from: 221, through: 270, by: 9) {
+        paint(386, y, 10, y < 249 ? SIMD3(31, 218, 215) : SIMD3(216, 31, 170))
+    }
+    // A dark stripe splits the colored core. A separate pellet sits beside it.
+    for y in 242...246 {
+        for x in 376...396 { pixels[(y * row + x * 4) + 1] = 0; pixels[(y * row + x * 4) + 2] = 0 }
+    }
+    paint(405, 244, 3, SIMD3(68, 221, 68))
+    // A saturated leaderboard heading and intentionally dark-red exterior.
+    paint(528, 10, 4, SIMD3(repeating: 248))
+    for y in 1..<height {
+        let edge = 538 + y / 8
+        for x in edge..<width {
+            let i = y * row + x * 4
+            pixels[i] = 9
+            pixels[i + 1] = 4
+            pixels[i + 2] = UInt8(x - edge < 4 ? 197 : 82)
+            pixels[i + 3] = 255
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(image, [])
+    let vision = Vision(radius: 0.2)
+    vision.calibrate(image: image, at: CGPoint(x: 305.0 / 640, y: 0.5))
+    guard let scene = vision.analyze(image, time: 1) else {
+        throw Failure("Vision did not return observations for the fixture.")
+    }
+    guard let head = scene.head, let forward = scene.forward,
+          simd_distance(head, SIMD2(310, 180)) < 10, forward.x > 0.8,
+          scene.world.food.count == 4, scene.world.food.filter(\.valuable).count == 1,
+          scene.world.clusters.count == 1, scene.world.foreign.count == 1, !scene.world.player.isEmpty,
+          !scene.world.boundary.contour.isEmpty, scene.world.foreign.runs.count > 15,
+          scene.drive.food.x > scene.drive.food.y, scene.drive.threat.y > scene.drive.threat.x,
+          scene.foreignBySide.y > 0, !scene.menu
+    else {
+        throw Failure("Vision fixture failed (scale \(scene.scale), food values \(scene.world.food.map(\.relativeValue)), clusters \(scene.world.clusters.count), foreign regions \(scene.world.foreign.count), boundary spans \(scene.world.boundary.contour.count), drive \(scene.drive)).")
+    }
+    let rect = CGRect(x: -640, y: -390, width: width, height: height)
+    let target = Target(id: 1, pid: 1, window: rect, crop: rect, displayBounds: rect, display: 1,
+                        displayPixels: rect.size, inset: 16, title: "")
+    guard let left = scene.cursor(-0.5, target: target), let right = scene.cursor(0.5, target: target),
+          target.permits(left), target.permits(right), left.y < right.y else {
+        throw Failure("Не пройдена проверка геометрии моторного выхода.")
+    }
+    CVPixelBufferLockBaseAddress(image, [])
+    paint(315, 173, 4, SIMD3(220, 36, 150))
+    CVPixelBufferUnlockBaseAddress(image, [])
+    guard let partial = vision.analyze(image, time: 1.10), partial.tracked, partial.head != nil,
+          let expired = vision.analyze(image, time: 1.30), expired.head == nil else {
+        throw Failure("Не пройдена проверка краткого сопровождения головы.")
+    }
+    vision.reset()
+    CVPixelBufferLockBaseAddress(image, [])
+    paint(315, 173, 4, SIMD3(repeating: 243))
+    CVPixelBufferUnlockBaseAddress(image, [])
+    guard let next = vision.analyze(image, time: 1.34), next.head != nil, !next.tracked else {
+        throw Failure("Сброс игровой сессии потерял цвет калибровки.")
+    }
+    print("Vision OK: scale, tracking expiry, calibration, HUD exclusion, food value and clusters, body occupancy, red boundary, sensory direction, and cursor geometry")
+}
+
+// An explicit local fixture path keeps captured pixels out of the runtime telemetry.
+func visionFileProbe(_ args: ArraySlice<String>) throws {
+    let fields = Array(args)
+    guard fields.count == 9,
+          let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: fields[0]) as CFURL, nil),
+          let input = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          let x = Int(fields[1]), let y = Int(fields[2]), let w = Int(fields[3]), let h = Int(fields[4]),
+          let sampleX = Double(fields[5]), let sampleY = Double(fields[6]),
+          let width = Int(fields[7]), let repetitions = Int(fields[8]),
+          w > 0, h > 0, width >= 120, width <= w, (1...20).contains(repetitions),
+          let image = input.cropping(to: CGRect(x: x, y: y, width: w, height: h)) else {
+        throw Failure("Usage: --frame-probe path cropX cropY cropW cropH sampleX sampleY outputWidth repeats")
+    }
+    let height = Int(Double(width) / Double(w) * Double(h))
+    var buffer: CVPixelBuffer?
+    guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess,
+          let buffer else { throw Failure("Could not allocate the local frame fixture.") }
+    CVPixelBufferLockBaseAddress(buffer, [])
+    let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: width, height: height,
+                                  bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: info) else {
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        throw Failure("Could not draw the local frame fixture.")
+    }
+    context.interpolationQuality = .medium
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    CVPixelBufferUnlockBaseAddress(buffer, [])
+    let vision = Vision(radius: 0.20)
+    vision.calibrate(image: buffer, at: CGPoint(x: sampleX, y: sampleY))
+    let start = monotonic()
+    var scene: VisionReading?
+    for index in 0..<repetitions { scene = vision.analyze(buffer, time: 1 + Double(index) / 30) }
+    guard let scene else { throw Failure("Could not analyse the local frame fixture.") }
+    let world = scene.world
+    print(String(format: "%dx%d  head=%@  scale=%.1f  %d food (%d valuable); %d clusters; %d foreign regions, %d spans; %d boundary spans; %.1f ms/frame",
+                 width, height, scene.head.map { String(describing: $0) } ?? "unresolved", scene.scale,
+                 world.food.count, world.food.filter(\.valuable).count, world.clusters.count,
+                 world.foreign.count, world.foreign.runs.count, world.boundary.contour.count,
+                 (monotonic() - start) * 1000 / Double(repetitions)))
+    print("Applied normalized input food \(scene.drive.food), threat \(scene.drive.threat)")
+    for cluster in world.clusters.prefix(4) {
+        print("Cluster at \(cluster.position): \(cluster.count) particles, estimated value \(cluster.totalValue)")
+    }
+    if let head = scene.head, let forward = scene.forward {
+        print("Head at \(head / SIMD2(Float(width), Float(height))); direction \(forward)")
+    }
+    if ProcessInfo.processInfo.environment["DROSLITHER_DIAGNOSTIC_POINTS"] == "1" {
+        for food in world.food {
+            print(String(format: "food %.3f,%.3f diameter=%.1f relativeValue=%.2f",
+                         food.position.x / Float(width), food.position.y / Float(height), food.diameter, food.relativeValue))
+        }
+    }
+}
