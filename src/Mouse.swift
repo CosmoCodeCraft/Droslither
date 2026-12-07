@@ -119,6 +119,7 @@ struct MousePacket: Codable {
     var boost: Bool = false
     var time: Double = 0
     var test: Bool = false
+    var commandID: Int? = nil
 }
 
 struct MouseNotice: Codable {
@@ -130,6 +131,9 @@ struct MouseNotice: Codable {
     var posting = false
     var commands = 0
     var cursorVerified = false
+    var token: UUID? = nil
+    var commandID: Int? = nil
+    var postedAt: Double? = nil
 }
 
 private let eventMarker: Int64 = 0x44524F534C495448
@@ -160,6 +164,8 @@ final class MouseGuard {
     private let source = CGEventSource(stateID: .privateState)
     private var lastLeftDown: Double = 0
     private var lastCommandPoint: CGPoint?
+    private var lastCommandID: Int?
+    private var lastPostedAt: Double?
     private var commands = 0
     private var lastReport = 0.0
     private var pointerConfirmed = false
@@ -167,7 +173,9 @@ final class MouseGuard {
     private func notice(_ kind: String, _ detail: String = "", point: CGPoint? = nil) {
         let value = MouseNotice(kind: kind, detail: detail, point: point, time: monotonic(),
                                 listening: tap != nil, posting: CGPreflightPostEventAccess(),
-                                commands: commands, cursorVerified: pointerConfirmed)
+                                commands: commands, cursorVerified: pointerConfirmed, token: gate.token,
+                                commandID: kind == "command" ? lastCommandID : nil,
+                                postedAt: kind == "command" ? lastPostedAt : nil)
         if let data = try? JSONEncoder().encode(value), let line = String(data: data, encoding: .utf8) {
             print(line)
             fflush(stdout)
@@ -276,6 +284,8 @@ final class MouseGuard {
             }
             gate.last = now
             lastCommandPoint = point
+            lastCommandID = input.commandID
+            lastPostedAt = monotonic()
             commands += 1
             if heldAt != nil { heldAt = point }
             if input.boost && heldAt == nil {
@@ -388,10 +398,12 @@ final class MouseConnection {
         }
     }
 
-    func send(_ message: MousePacket) {
-        guard process.isRunning, var bytes = try? JSONEncoder().encode(message) else { return }
+    @discardableResult
+    func send(_ message: MousePacket) -> Bool {
+        guard process.isRunning, var bytes = try? JSONEncoder().encode(message) else { return false }
         bytes.append(10)
-        try? input.fileHandleForWriting.write(contentsOf: bytes)
+        do { try input.fileHandleForWriting.write(contentsOf: bytes); return true }
+        catch { return false }
     }
 
     func close() {

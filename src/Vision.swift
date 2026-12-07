@@ -13,6 +13,8 @@ struct VisionReading {
     let scale: Float
     let foodBySide, foreignBySide, boundaryBySide, loomingBySide: SIMD2<Float>
     let drive: Drive
+    let foodSectors: [Float]
+    let obstacleStimuli: [ObstacleStimulus]
     let menu: Bool
     let width, height: Int
 
@@ -281,68 +283,33 @@ final class Vision: @unchecked Sendable {
             }
         }
         let scale = max(3.8, bodyWidth ?? (lastEyeSpacing ?? max(4, side * 0.016)) * 1.45)
-        let world = raster.world(hud: hud, scale: scale, head: head, direction: direction, eyes: white, settings: settings)
         let old = prior.flatMap { time > $0.time && time - $0.time < 0.17 && $0.size == size ? $0 : nil }
+        let world = raster.world(hud: hud, scale: scale, head: head, direction: direction, eyes: white,
+                                 previousBoundary: old?.world.boundary.candidates ?? [], settings: settings)
         var drive = Drive()
-        var food = SIMD2<Float>.zero
-        var foreign = SIMD2<Float>.zero
-        var boundary = SIMD2<Float>.zero
+        var food = FoodStimulus()
+        var foreign = ThreatStimulus(), boundary = ThreatStimulus(), uncertain = ThreatStimulus()
         var looming = SIMD2<Float>.zero
         if let head, let direction {
             let motion = old.flatMap { cameraShift(before: $0.world.food, now: world.food, scale: scale) }
             prior = Observation(time: time, size: size, head: head, world: world)
-            let worldSize = Float(min(width, height))
-            let foodReach = min(worldSize * 0.52, max(scale * 12, worldSize * 0.18))
-            let threatReach = min(worldSize * 0.55, max(scale * 8, worldSize * 0.14))
-            func project(_ point: SIMD2<Float>, reach: Float) -> (weight: Float, side: SIMD2<Float>) {
-                let delta = point - head
-                let length = simd_length(delta)
-                guard length > 1, length < reach else { return (0, .zero) }
-                let vector = delta / length
-                let front = simd_dot(vector, direction)
-                let lateral = direction.x * vector.y - direction.y * vector.x
-                let pan = min(1, max(-1, lateral * 1.3))
-                let weight = (1 - length / reach) * max(0, front * 0.77 + 0.35)
-                return (weight, SIMD2(0.5 - pan * 0.5, 0.5 + pan * 0.5))
-            }
-            for particle in world.food {
-                let hit = project(particle.position, reach: foodReach)
-                food += hit.side * hit.side * (hit.weight * particle.relativeValue * particle.confidence)
-            }
-            // Compress the symmetric component before saturation to preserve left/right contrast.
-            let shared = min(food.x, food.y)
-            let directional = simd_max(.zero, food - SIMD2(repeating: shared * 0.83))
-            func compress(_ value: Float) -> Float { 1 - exp(-settings.foodSensitivity * value) }
-            drive.food = SIMD2(compress(directional.x), compress(directional.y))
-
-            func occupied(_ points: [SIMD2<Float>], priorPoints: [SIMD2<Float>], compensate: Bool) -> SIMD2<Float> {
-                var occupancy = SIMD2<Float>.zero
-                for point in points {
-                    let hit = project(point, reach: threatReach)
-                    occupancy = simd_max(occupancy, hit.side * hit.weight)
-                    guard let old, let motion, !priorPoints.isEmpty else { continue }
-                    let projected = point - motion
-                    guard let preceding = priorPoints.min(by: {
-                        simd_distance_squared($0, projected) < simd_distance_squared($1, projected)
-                    }), simd_distance(preceding, projected) < scale * 1.55 else { continue }
-                    // Foreign motion is measured after camera translation. A boundary's
-                    // approach is a real change in player-relative clearance.
-                    let from = compensate ? preceding + motion : preceding
-                    let oldHead = compensate ? head : old.head
-                    let gain = simd_distance(from, oldHead) - simd_distance(point, head)
-                    let closing = min(1, max(0, gain / (scale * 0.28) - 0.18))
-                    looming = simd_max(looming, hit.side * (hit.weight * closing))
-                }
-                return occupancy
-            }
-            foreign = occupied(world.foreign.sectors, priorPoints: old?.world.foreign.sectors ?? [], compensate: true)
-            boundary = occupied(world.boundary.sectors, priorPoints: old?.world.boundary.sectors ?? [], compensate: false)
-            // Static occupancy is a weaker engineered input; measured approach adds a phasic contribution.
-            let proximity = simd_max(foreign, boundary)
-            drive.threat = simd_min(SIMD2(repeating: 1), proximity * 0.63 + looming * 0.78)
-            if let motion {
+            let pose = SensoryPose(head: head, forward: direction, scale: scale, fieldSide: Float(min(width, height)))
+            food = encodeFood(world.food, pose: pose, sensitivity: settings.foodSensitivity)
+            drive.food = food.input
+            let interval = old.map { Float(time - $0.time) }
+            foreign = encodeThreat(world.foreign.sectors, prior: old?.world.foreign.sectors ?? [],
+                pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "body", confidence: 0.90)
+            boundary = encodeThreat(world.boundary.sectors, prior: old?.world.boundary.sectors ?? [],
+                pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "boundary", confidence: 0.97)
+            uncertain = encodeThreat(world.foreign.uncertainSectors, prior: old?.world.foreign.uncertainSectors ?? [],
+                pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "uncertain", confidence: 0.48)
+            let one = SIMD2<Float>(repeating: 1)
+            let proximity = one - (one - foreign.staticInput) * (one - boundary.staticInput) * (one - uncertain.staticInput)
+            looming = one - (one - foreign.dynamicInput) * (one - boundary.dynamicInput) * (one - uncertain.dynamicInput)
+            drive.threat = one - (one - proximity * 0.58) * (one - looming * 0.90)
+            if let motion, let interval {
                 let lateral = direction.x * motion.y - direction.y * motion.x
-                let intensity = min(0.64, simd_length(motion) / max(5, scale) * 1.1)
+                let intensity = min(0.64, simd_length(motion) / max(5, scale) * min(2, 0.037 / interval))
                 let pan = min(1, max(-1, lateral / max(2, scale * 0.52)))
                 drive.flow = SIMD2(0.5 - pan * 0.5, 0.5 + pan * 0.5) * intensity
             }
@@ -351,8 +318,9 @@ final class Vision: @unchecked Sendable {
         }
         let centerMarks = white.filter { simd_distance($0.center, mid) < headRadius * 0.8 && $0.area >= 6 }.count
         return VisionReading(head: head, forward: direction, tracked: tracked, world: world, hud: hudRects,
-                             scale: scale, foodBySide: food, foreignBySide: foreign,
-                             boundaryBySide: boundary, loomingBySide: looming, drive: drive,
+                             scale: scale, foodBySide: food.sides, foreignBySide: foreign.staticInput,
+                             boundaryBySide: boundary.staticInput, loomingBySide: looming, drive: drive,
+                             foodSectors: food.sectors, obstacleStimuli: foreign.obstacles + boundary.obstacles + uncertain.obstacles,
                              menu: head == nil && centerMarks > 9, width: width, height: height)
     }
 
@@ -434,6 +402,14 @@ func visionProbe() throws {
         for x in 376...396 { pixels[(y * row + x * 4) + 1] = 0; pixels[(y * row + x * 4) + 2] = 0 }
     }
     paint(405, 244, 3, SIMD3(68, 221, 68))
+    // A red snake reaches the left edge. Its visible sides must stay in the body mask.
+    for x in stride(from: 14, through: 134, by: 8) {
+        paint(x, 93, 13, SIMD3(22, 24, 174))
+    }
+    // A thinner opponent with alternating colors, independent of the player's scale.
+    for x in stride(from: 85, through: 134, by: 5) {
+        paint(x, 241, 4, x % 2 == 0 ? SIMD3(140, 130, 65) : SIMD3(23, 105, 119))
+    }
     // A saturated leaderboard heading and intentionally dark-red exterior.
     paint(528, 10, 4, SIMD3(repeating: 248))
     for y in 1..<height {
@@ -449,14 +425,18 @@ func visionProbe() throws {
     CVPixelBufferUnlockBaseAddress(image, [])
     let vision = Vision(radius: 0.2)
     vision.calibrate(image: image, at: CGPoint(x: 305.0 / 640, y: 0.5))
+    guard let first = vision.analyze(image, time: 0.967), first.world.boundary.contour.isEmpty,
+          !first.world.boundary.candidates.isEmpty else { throw Failure("Boundary confirmation requires two observations.") }
     guard let scene = vision.analyze(image, time: 1) else {
         throw Failure("Vision did not return observations for the fixture.")
     }
     guard let head = scene.head, let forward = scene.forward,
           simd_distance(head, SIMD2(310, 180)) < 10, forward.x > 0.8,
           scene.world.food.count == 4, scene.world.food.filter(\.valuable).count == 1,
-          scene.world.clusters.count == 1, scene.world.foreign.count == 1, !scene.world.player.isEmpty,
+          scene.world.clusters.count == 1, scene.world.foreign.count >= 3, !scene.world.player.isEmpty,
           !scene.world.boundary.contour.isEmpty, scene.world.foreign.runs.count > 15,
+          scene.world.foreign.runs.contains(where: { $0.x < 15 && $0.y > 83 && $0.y < 101 }),
+          scene.world.boundary.exterior.allSatisfy({ $0.x > 490 }),
           scene.drive.food.x > scene.drive.food.y, scene.drive.threat.y > scene.drive.threat.x,
           scene.foreignBySide.y > 0, !scene.menu
     else {
@@ -483,11 +463,12 @@ func visionProbe() throws {
     guard let next = vision.analyze(image, time: 1.34), next.head != nil, !next.tracked else {
         throw Failure("Сброс игровой сессии потерял цвет калибровки.")
     }
+    try sensoryProbe()
     print("Vision OK: scale, tracking expiry, calibration, HUD exclusion, food value and clusters, body occupancy, red boundary, sensory direction, and cursor geometry")
 }
 
 // An explicit local fixture path keeps captured pixels out of the runtime telemetry.
-func visionFileProbe(_ args: ArraySlice<String>) throws {
+func readVisionFixture(_ args: ArraySlice<String>) throws -> (CVPixelBuffer, CGPoint, Int) {
     let fields = Array(args)
     guard fields.count == 9,
           let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: fields[0]) as CFURL, nil),
@@ -514,8 +495,14 @@ func visionFileProbe(_ args: ArraySlice<String>) throws {
     context.interpolationQuality = .medium
     context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
     CVPixelBufferUnlockBaseAddress(buffer, [])
+    return (buffer, CGPoint(x: sampleX, y: sampleY), repetitions)
+}
+
+func visionFileProbe(_ args: ArraySlice<String>) throws {
+    let (buffer, sample, repetitions) = try readVisionFixture(args)
+    let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
     let vision = Vision(radius: 0.20)
-    vision.calibrate(image: buffer, at: CGPoint(x: sampleX, y: sampleY))
+    vision.calibrate(image: buffer, at: sample)
     let start = monotonic()
     var scene: VisionReading?
     for index in 0..<repetitions { scene = vision.analyze(buffer, time: 1 + Double(index) / 30) }

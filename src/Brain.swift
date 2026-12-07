@@ -47,6 +47,7 @@ struct BrainReading {
     let spikes: UInt32
     let simulatedMilliseconds: Int
     let computeMilliseconds: Double
+    let metalMilliseconds: Double
     let speed: Double
     let glow: [Float]
 }
@@ -160,7 +161,11 @@ final class Brain: @unchecked Sendable {
         for (sets, hz) in zip(inputs, values) {
             for side in 0..<2 { flysim_clamp(sim, sets[side], max(0, hz[side])) }
         }
+        let metalStart = monotonic()
+        let span = runtimeSignposts.beginInterval("FlySim batch")
         flysim_run(sim, 0.001, ticks)
+        runtimeSignposts.endInterval("FlySim batch", span)
+        let metalMilliseconds = (monotonic() - metalStart) * 1000
         guard let rates = flysim_rate_buffer(sim, nil) else { return nil }
         func read(_ sets: [FlySet]) -> SIMD2<Float> {
             SIMD2(flysim_set_rate(sim, sets[0]), flysim_set_rate(sim, sets[1]))
@@ -173,9 +178,11 @@ final class Brain: @unchecked Sendable {
             - (escape.y - escape.x) * settings.escapeGain
         let command = tanh(target * 1.40)
         let targetAngle = abs(command) < 0.025 ? 0 : command
-        turn += min(0.16, max(-0.16, 0.25 * (targetAngle - turn)))
         let escapePeak = max(escape.x, escape.y)
         let seconds = Float(ticks) * 0.001
+        let maxTurnChange = 5.3 * seconds
+        let turnDelta = (1 - exp(-seconds / 0.075)) * (targetAngle - turn)
+        turn += min(maxTurnChange, max(-maxTurnChange, turnDelta))
         boostLoad += (escapePeak - boostLoad) * (1 - exp(-seconds / 0.095))
         boostDwell = boostLoad >= settings.boostOnHz ? boostDwell + seconds : 0
         boost = boost ? boostLoad >= settings.boostOffHz : boostDwell >= 0.12
@@ -184,6 +191,7 @@ final class Brain: @unchecked Sendable {
         return BrainReading(turnRate: steering, escapeRate: escape, sensoryRates: sensory, appliedRates: values,
                             angle: turn, boost: boost, spikes: droslither_spikes_in_last_tick(sim),
                             simulatedMilliseconds: Int(ticks), computeMilliseconds: compute * 1000,
+                            metalMilliseconds: metalMilliseconds,
                             speed: Double(ticks) / 1000 / max(elapsed, compute), glow: glow)
     }
 }

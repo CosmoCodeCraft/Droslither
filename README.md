@@ -68,3 +68,22 @@ The installed window was checked with the brain and game preview visible togethe
 The control loop checks for a fresh frame at 60 Hz with capture still capped at 30 FPS. Preview pixels are copied on a separate queue. The full capture area and connectome remain in use. Gameplay throughput was not remeasured before closing out this version. The striped-body, nearby-food, boundary and mouse-gate probes passed.
 
 **Сеанс → Журнал JSONL** enables an optional local log at `~/Library/Logs/Droslither/telemetry.jsonl`, sampled every 750 ms. In each record, `perceptionLive` and `neuralLive` indicate whether the corresponding timestamped sample is current. Neural spike count refers to the final 1 ms simulation tick of its batch. Left and right rates are in Hz. Logging was compiled but was not tested in a live game.
+
+## 0.4.2
+
+- Vision and FlySim run on separate serial queues. The neural clock holds the latest valid timestamped observation, schedules batches of 20–42 simulation milliseconds, and expires stimuli after 115 ms. Motor output retains the pose of its source frame and is rejected past 135 ms. Capture remains capped at 30 FPS with the full calibrated field of view. The existing independent mouse watchdog and its 160 ms expiry remain in force.
+- Patterned bodies use contrast, cross-section support and shape. Small opponents are evaluated at image scale. The red exterior must show depth from an edge and a brighter rim with comparable geometry across two frames. Unconfirmed red regions stay eligible as obstacles.
+- Food is represented by 16 egocentric sectors, clockwise from the direction of travel in screen coordinates. The spatial pattern is logged, and only bounded left/right salience is mapped to LC10a. Threat inputs combine static occupancy and measured closing, with camera compensation used to associate observations and estimate independent motion when available. Motor outputs still derive from DNa12 and DNp01. Temporal smoothing uses elapsed time.
+- Instrumentation separates vision, the FlySim batch, brain drawing and preview copying. The `runtime` fields report measured rates over approximately 750 ms. `frameToDispatchMs` ends at the app's IPC send. `frameToPostMs` and `frameToCursorConfirmationMs` are available for sampled helper confirmations. They measure macOS cursor behavior and provide no confirmation from the browser.
+- Enable **Сеанс → Журнал JSONL** for roughly 1.3 Hz, and **Частый журнал (до 12 Гц)** for more detail. The writer uses a bounded asynchronous queue. Schema 2 rows in `~/Library/Logs/Droslither/telemetry.jsonl` include session, frame, batch and command IDs. Paused logs omit repeated frozen neural samples. Spikes are counted across the model in the final 1 ms tick of the batch. Screen-based score and exact batch-wide spike totals are unavailable.
+
+A short Metal replay reused a saved screen frame with 30 Hz input and 60 Hz polling. It measured vision, neural output on the main thread and optional preview copying and brain drawing, without live capture or cursor injection.
+
+| Replay mode | Visualizations | Model / real time | Vision | Median age at first neural output |
+| --- | --- | ---: | ---: | ---: |
+| Serial | Off | 0.840× | 19.4 Hz | 46.4 ms |
+| Independent clocks | Off | 1.004× | 29.7 Hz | 36.2 ms |
+| Serial | On | 0.840× | 19.4 Hz | 56.7 ms |
+| Independent clocks | On | 0.999× | 29.7 Hz | 35.6 ms |
+
+Use `./run.sh --probe` for the local smoke checks and `./run.sh --runtime-probe path cropX cropY cropW cropH sampleX sampleY outputWidth 2` for the paired replay. Gameplay throughput and mouse confirmation latency require a live session.

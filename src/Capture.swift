@@ -7,6 +7,7 @@ import CoreVideo
 struct CapturedFrame: @unchecked Sendable {
     let pixels: CVPixelBuffer
     let time: Double
+    var id: Int = 0
 
     func previewImage() -> CGImage? {
         guard CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA,
@@ -27,6 +28,7 @@ struct CapturedFrame: @unchecked Sendable {
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let lock = NSLock()
     private var latest: CapturedFrame?
+    private var count = 0
     private var stream: SCStream?
     private let delivery = DispatchQueue(label: "local.droslither.capture", qos: .userInteractive)
     private var generation = 0
@@ -83,6 +85,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func frame() -> CapturedFrame? { lock.withLock { latest } }
+    func receivedCount() -> Int { lock.withLock { count } }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of outputType: SCStreamOutputType) {
@@ -96,7 +99,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard timestamp.isFinite, timestamp <= now + 0.025, now - timestamp < 0.25 else { return }
         lock.withLock {
             if self.stream === stream {
-                latest = CapturedFrame(pixels: pixels, time: min(timestamp, now))
+                count += 1
+                latest = CapturedFrame(pixels: pixels, time: min(timestamp, now), id: count)
             }
         }
     }

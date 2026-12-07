@@ -28,6 +28,7 @@ struct BodyObservation {
     let nearest: SIMD2<Float>?
     let sectors: [SIMD2<Float>]
     let count: Int
+    let uncertainSectors: [SIMD2<Float>]
 }
 
 struct BoundaryObservation {
@@ -35,6 +36,7 @@ struct BoundaryObservation {
     let contour: [MaskRun]
     let nearest: SIMD2<Float>?
     let sectors: [SIMD2<Float>]
+    let candidates: [CGRect]
 }
 
 struct PerceptionSettings: Codable {
@@ -137,8 +139,38 @@ struct WorldFrame {
 }
 
 extension Raster {
+    // The exterior fills substantial depth from a frame edge and has a darker
+    // interior behind a brighter rim. Red foreground that fails stays eligible as a body.
+    func boundaryLabel(_ object: VisualObject, labels: [Int32]) -> Bool {
+        let side = min(width, height)
+        guard object.area >= Int(Float(width * height) * 0.008),
+              object.shortSide >= Float(side) * 0.075 else { return false }
+        let b = object.bounds
+        let edges = [(b.minX <= 2, 1, width, 1, height, width),
+                     (b.maxX >= CGFloat(width - 2), width - 2, width, -1, height, width),
+                     (b.minY <= 2, width, 1, width, width, height),
+                     (b.maxY >= CGFloat(height - 2), (height - 2) * width, 1, -width, width, height)]
+        for (touches, origin, across, inward, length, depth) in edges where touches {
+            let minimum = max(12, Int(Float(side) * 0.078))
+            var deep = 0, rimmed = 0
+            for offset in Swift.stride(from: 2, to: length - 2, by: 3) {
+                let first = origin + across * offset
+                guard labels[first] == object.id else { continue }
+                var d = 1
+                while d < depth - 2, labels[first + inward * d] == object.id { d += 1 }
+                guard d >= minimum else { continue }
+                deep += 1
+                let interior = color(first + inward * (d / 2)).x
+                let rim = max(color(first + inward * (d - 1)).x, color(first + inward * (d - 2)).x)
+                if d < depth - 2, interior < 135, rim > interior * 1.25 + 17 { rimmed += 1 }
+            }
+            if deep >= max(4, length / 25), rimmed * 3 >= deep { return true }
+        }
+        return false
+    }
+
     func world(hud: [UInt8], scale: Float, head: SIMD2<Float>?, direction: SIMD2<Float>?,
-               eyes: [VisualObject], settings: PerceptionSettings) -> WorldFrame {
+               eyes: [VisualObject], previousBoundary: [CGRect], settings: PerceptionSettings) -> WorldFrame {
         let length = width * height
         var solids = [UInt8](repeating: 0, count: length)
         var red = solids
@@ -148,8 +180,17 @@ extension Raster {
                 guard hud[i] == 0 else { continue }
                 let c = color(i)
                 let hi = c.max(), lo = c.min()
-                // A moderate core threshold preserves dark bands on multicolored skins.
-                if (hi >= 105 && hi - lo >= 43) || lo >= 146 { solids[i] = 1 }
+                if (hi >= 105 && hi - lo >= 43) || lo >= 146 {
+                    solids[i] = 1
+                } else if hi >= 68 {
+                    // Dark colored patches may still stand out from the blue tiled field.
+                    let warm = max(c.x, c.y + 4) - c.z
+                    if warm >= 19, hi - lo >= 31 {
+                        let surroundings = color(i - 1) + color(i + 1) + color(i - width) + color(i + width)
+                        let nearby = surroundings * 0.25
+                        if simd_reduce_max(simd_abs(c - nearby)) >= 9 || warm >= 27 { solids[i] = 1 }
+                    }
+                }
                 if c.x >= 43 && c.x >= c.y * 1.8 + 9 && c.x >= c.z * 1.55 + 12 {
                     red[i] = 1
                 }
@@ -157,13 +198,15 @@ extension Raster {
         }
 
         let (redObjects, redLabels) = components(red)
-        let minimumArea = Float(length) * 0.0035
-        let boundaryIDs = Set(redObjects.filter { object in
-            let b = object.bounds
-            let edge = b.minX <= 3 || b.minY <= 3 || b.maxX >= CGFloat(width - 3) || b.maxY >= CGFloat(height - 3)
-            return edge && Float(object.area) >= minimumArea
-                && object.longSide >= Float(min(width, height)) * 0.30
-                && Float(object.area) / object.longSide >= max(scale * 0.9, Float(min(width, height)) * 0.022)
+        let exteriorCandidates = redObjects.filter { boundaryLabel($0, labels: redLabels) }
+        // A first observation remains foreground. Only matching exterior
+        // geometry on a second frame can remove it from normal body perception.
+        let boundaryIDs = Set(exteriorCandidates.filter { candidate in
+            previousBoundary.contains {
+                let overlap = $0.intersection(candidate.bounds)
+                return !overlap.isNull && overlap.width * overlap.height >=
+                    0.32 * max($0.width * $0.height, candidate.bounds.width * candidate.bounds.height)
+            }
         }.map(\.id))
         var exterior = [UInt8](repeating: 0, count: length)
         var contour = exterior
@@ -185,8 +228,9 @@ extension Raster {
 
         // Rejoin dark stripes only when both facing ends have body-width cross-sections.
         // Search along three directions and keep the original narrow pellet components.
-        let gap = max(2, min(8, Int(scale * 0.34)))
-        let crossSection = max(2, min(5, Int(scale * 0.18)))
+        let imageSide = Float(min(width, height))
+        let gap = max(3, min(16, Int(imageSide * 0.042)))
+        let crossSection = max(2, min(4, Int(imageSide * 0.009)))
         let margin = crossSection + 1
         if width > 2 * margin && height > 2 * margin {
             var bridged = solids
@@ -203,14 +247,24 @@ extension Raster {
                         let along = dx + dy * width
                         let across = (dx * width - dy) * crossSection
                         guard solids[i + along] == 0, broad(i, across: across, along: along, behind: 1) else { continue }
-                        for step in 1...gap + 1 {
+                        for step in 2...gap + 1 {
                             let endX = x + dx * step, endY = y + dy * step
                             guard endX >= margin, endX < width - margin, endY < height - margin else { break }
                             let end = i + step * along
                             guard hud[end] == 0, exterior[end] == 0 else { break }
                             if solids[end] == 0 { continue }
                             if broad(end, across: across, along: along, behind: -1) {
-                                for offset in 1..<step { bridged[i + offset * along] = 1 }
+                                // Longer repairs require support parallel to the gap line.
+                                let neighbor = (dx * width - dy)
+                                let extended = step <= 5 ||
+                                    ((solids[i - neighbor] == 1 && solids[end - neighbor] == 1) &&
+                                     (solids[i + neighbor] == 1 && solids[end + neighbor] == 1))
+                                if extended && (1..<step).allSatisfy({ offset in
+                                    let at = i + offset * along
+                                    return hud[at] == 0 && exterior[at] == 0
+                                }) {
+                                    for offset in 1..<step { bridged[i + offset * along] = 1 }
+                                }
                             }
                             break
                         }
@@ -258,7 +312,10 @@ extension Raster {
         }
         var food: [FoodParticle] = []
         var foreignIDs = Set<Int32>()
+        var uncertainIDs = Set<Int32>()
         var uncertain: [CGRect] = []
+        let minimumThickness = max(2.3, imageSide * 0.009)
+        let minimumLength = max(8, imageSide * 0.026)
         for object in objects where object.area >= 2 {
             if owner == object.id {
                 if headsByBody[owner]?.isEmpty == false {
@@ -270,8 +327,10 @@ extension Raster {
             let normalizedArea = Float(object.area) / (scale * scale)
             let thickness = Float(object.area) / max(object.longSide, 1)
             let elongated = object.longSide / max(object.shortSide, 1) >= 1.65
-            let bodyLike = object.longSide > scale * 1.55 && normalizedArea > 0.42 &&
-                (thickness >= scale * 0.34 || (elongated && thickness >= scale * 0.26))
+            let bodyLike = object.longSide >= minimumLength && thickness >= minimumThickness &&
+                ((elongated && object.circularity < 0.68) ||
+                 (object.longSide >= max(minimumLength * 2, scale * 1.4) &&
+                  (object.circularity < 0.48 || normalizedArea > 0.85)))
             if bodyLike || headsByBody[object.id] != nil {
                 foreignIDs.insert(object.id)
                 continue
@@ -279,7 +338,12 @@ extension Raster {
             let compact = object.longSide / max(object.shortSide, 1) <= 1.8 &&
                 object.circularity >= 0.42 && object.fill >= 0.46
             guard compact, object.longSide <= max(4, scale * 1.13), normalizedArea <= 1.0 else {
-                if object.area >= 5 && uncertain.count < 50 { uncertain.append(object.bounds) }
+                if object.area >= 5 && uncertain.count < 50 {
+                    uncertain.append(object.bounds)
+                    if object.longSide >= minimumLength * 0.7 && thickness >= minimumThickness * 0.7 {
+                        uncertainIDs.insert(object.id)
+                    }
+                }
                 continue
             }
             if let head, simd_distance(head, object.center) < scale * 0.65 { continue }
@@ -343,16 +407,44 @@ extension Raster {
 
         let own = owner == 0 ? [] : runs(2) { labels[$0] == owner }
         let others = foreignIDs.isEmpty ? [] : runs(2) { foreignIDs.contains(labels[$0]) }
+        // A compact colored patch enclosed by the same body on both sides is a
+        // skin marking. A neighboring pellet on the outside remains available.
+        food.removeAll { particle in
+            let step = max(2, particle.diameter * 0.55)
+            for axis in [SIMD2<Float>(1, 0), SIMD2(0, 1), SIMD2(0.707, 0.707), SIMD2(-0.707, 0.707)] {
+                func body(_ sign: Float) -> Int32 {
+                    for offset in 0...gap {
+                        let p = particle.position + axis * (sign * (step + Float(offset)))
+                        guard let i = index(p), hud[i] == 0, exterior[i] == 0 else { return 0 }
+                        let label = labels[i]
+                        if label > 0, label == owner || foreignIDs.contains(label) { return label }
+                    }
+                    return 0
+                }
+                let before = body(-1)
+                if before > 0 && body(1) == before { return true }
+            }
+            return false
+        }
+        let mergedHeads = headsByBody[owner] ?? []
+        let ambiguous = uncertainIDs.isEmpty && mergedHeads.isEmpty ? [] : runs(3) { index in
+            if uncertainIDs.contains(labels[index]) { return true }
+            guard owner != 0, labels[index] == owner, !mergedHeads.isEmpty, let head else { return false }
+            let point = self.point(index)
+            return simd_distance_squared(point, head) > scale * scale * 2.25 &&
+                mergedHeads.contains { simd_distance_squared($0, point) < scale * scale * 5 }
+        }
         let outside = boundaryIDs.isEmpty ? [] : runs(2) { exterior[$0] == 1 }
         let rim = boundaryIDs.isEmpty ? [] : runs(1) { contour[$0] == 1 }
         let (foreignSectors, nearestForeign) = sectors(others)
+        let (uncertainSectors, _) = sectors(ambiguous)
         let (boundarySectors, nearestBoundary) = sectors(rim)
         return WorldFrame(food: food, clusters: foodClusters(food, scale: scale), player: own,
                           foreign: BodyObservation(runs: others, nearest: nearestForeign, sectors: foreignSectors,
-                                                   count: foreignIDs.count),
+                                                   count: foreignIDs.count, uncertainSectors: uncertainSectors),
                           foreignHeads: headsByBody.filter { foreignIDs.contains($0.key) }.flatMap { $0.value },
                           boundary: BoundaryObservation(exterior: outside, contour: rim, nearest: nearestBoundary,
-                                                        sectors: boundarySectors),
+                                                        sectors: boundarySectors, candidates: exteriorCandidates.map(\.bounds)),
                           uncertain: uncertain)
     }
 }

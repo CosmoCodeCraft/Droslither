@@ -38,7 +38,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let boostToggle = NSButton(checkboxWithTitle: "Разрешить ускорение", target: nil, action: nil)
     private let renderToggle = NSButton(checkboxWithTitle: "3D-визуализация", target: nil, action: nil)
     private let resetToggle = NSButton(checkboxWithTitle: "Сбрасывать мозг между партиями", target: nil, action: nil)
-    private let processing = DispatchQueue(label: "local.droslither.model", qos: .userInteractive)
+    private let modelQueue = DispatchQueue(label: "local.droslither.model", qos: .userInitiated)
+    private let visionQueue = DispatchQueue(label: "local.droslither.vision", qos: .userInteractive)
+    private lazy var neuralRunner = NeuralRunner(queue: modelQueue)
     private let previewQueue = DispatchQueue(label: "local.droslither.preview", qos: .utility)
     private var settings: Settings?
     private var brain: Brain?
@@ -69,24 +71,33 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var previewBusy = false
     private var lastGeometryCheck = 0.0
     private var stateID = UUID()
+    private var latestObserved: ObservedFrame?
     private var lastSample = 0.0
-    private var lastRendered = 0.0
     private var lastGlow = 0.0
     private var lastHighConfidence = 0.0
     private var validFrames = 0
     private var menuFrames = 0
-    private var smoothedFps = 0.0
     private var lastSeenTimestamp = 0.0
     private var allowRestart = false
     private var needsRecalibration = false
     private var previousAim: CGPoint?
+    private var previousAimTime: Double?
     private var terminating = false
     private var safetyReceiptURL: URL?
     private var binaryFingerprint: String?
     private var telemetry: Telemetry?
     private var lastTelemetryTime = 0.0
+    private var telemetryFrameID: Int?
+    private var sessionID = UUID()
+    private var detailedTelemetry = false
     private var latestPerception: PerceptionSample?
     private var latestNeural: NeuralSample?
+    private var meter = RuntimeMeter()
+    private var commandID = 0
+    private var recentMotor: [MotorSample] = []
+    private var latestMouseConfirmation: MouseConfirmation?
+    private var previewCopyMs: Double?
+    private var brainDrawMs: Double?
     private var checkingDisplay = false
     private var visibleBrainDemo: Bool { CommandLine.arguments.contains("--visible-brain-demo") }
     private var showDiagnostic: Bool { previewToggle.state == .on }
@@ -113,7 +124,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let settings = try Settings.load()
             self.settings = settings
             vision = Vision(radius: settings.headSearchRadius, settings: settings.perception ?? PerceptionSettings())
-            processing.async { [weak self] in
+            modelQueue.async { [weak self] in
                 let result = Result { try Brain(Bundle.main.resourceURL!, settings: settings) }
                 DispatchQueue.main.async { [weak self] in self?.loaded(result) }
             }
@@ -152,7 +163,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for sample in 0..<10 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2 + Double(sample) * 0.24) { [weak self] in
                 guard let self, self.stateID == generation, !self.terminating else { return }
-                self.processing.async { [weak self] in
+                self.modelQueue.async { [weak self] in
                     let reading = brain.step(Drive(food: SIMD2(1, 0)), fixedSteps: 30)
                     if sample == 9 { brain.pause() }
                     DispatchQueue.main.async { [weak self] in
@@ -263,6 +274,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("Проверка мыши", #selector(testMouse), "t"),
             ("Проверка 3D", #selector(testBrainDisplay), "b"),
             ("Журнал JSONL", #selector(toggleTelemetry), ""),
+            ("Частый журнал (до 12 Гц)", #selector(toggleDetailedTelemetry), ""),
             ("Разрешения macOS", #selector(permission), ""),
             ("Начать", #selector(begin), ""),
             ("Пауза", #selector(pause), ""),
@@ -345,11 +357,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func setMode(_ new: Mode, _ reason: String) {
+        let changed = mode != new || help.stringValue != reason
         mode = new
         status.stringValue = new.rawValue
         brainView.setPhase(new.rawValue)
         help.stringValue = reason
         status.textColor = new == .running ? .systemMint : new == .failure ? .systemOrange : .labelColor
+        if changed { logTelemetry(at: monotonic(), reason: reason) }
     }
 
     private func connectMouse() {
@@ -380,6 +394,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             mouseReady = false
             if mode == .running || mode == .countdown { halt(.failure, "Контроллер мыши отключился.") }
         case "armed":
+            guard notice.token == token, token != nil else { return }
             armed = true
             mouseCommands = 0
             cursorVerified = false
@@ -388,8 +403,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         case "command":
             if testingPanel != nil { testPointer = testPointer || notice.cursorVerified }
-            if mode == .running {
+            if mode == .running, token != nil, notice.token == token {
                 mouseCommands = notice.commands
+                if let commandID = notice.commandID, let postedAt = notice.postedAt,
+                   let motor = recentMotor.last(where: { $0.commandID == commandID }) {
+                    latestMouseConfirmation = MouseConfirmation(motor: motor, postedAt: postedAt,
+                        confirmedAt: notice.time, frameToPostMs: (postedAt - motor.frameTime) * 1000,
+                        frameToCursorConfirmationMs: (notice.time - motor.frameTime) * 1000)
+                }
                 if notice.cursorVerified && !cursorVerified {
                     help.stringValue = "Курсор подтверждён · Ctrl+Option+S — аварийная остановка"
                 }
@@ -510,7 +531,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         preview.renderedFrame = nil
         preview.reading = nil
         preview.needsDisplay = true
-        if let vision { processing.async { vision.reset(keepCalibration: false) } }
+        latestObserved = nil
+        if let vision { visionQueue.async { vision.reset(keepCalibration: false) } }
     }
 
     private func setCorner(_ point: CGPoint, first: Bool) {
@@ -551,7 +573,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard mode != .running, mode != .countdown, let vision, target != nil,
               monotonic() - frame.time <= 1.0 else { return }
         let calibrationState = stateID
-        processing.async { [weak self] in
+        visionQueue.async { [weak self] in
             vision.calibrate(image: frame.pixels, at: point)
             let sampled = vision.calibrated
             DispatchQueue.main.async { [weak self] in
@@ -575,9 +597,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func togglePreview() {
         preview.isHidden = !showDiagnostic
+        if !showDiagnostic { previewCopyMs = nil }
         visual.needsLayout = true
     }
-    @objc private func toggleRender() { brainView.setEnabled(showBrain) }
+    @objc private func toggleRender() {
+        brainView.setEnabled(showBrain)
+        if !showBrain { brainDrawMs = nil }
+    }
 
     @objc private func toggleTelemetry(_ item: NSMenuItem) {
         if let telemetry {
@@ -590,10 +616,36 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 telemetry = try Telemetry()
                 item.state = .on
                 help.stringValue = "Журнал: ~/Library/Logs/Droslither/telemetry.jsonl"
+                logTelemetry(at: monotonic(), reason: "Журнал включён.")
             } catch {
                 help.stringValue = "Журнал недоступен: \(error.localizedDescription)"
             }
         }
+    }
+
+    @objc private func toggleDetailedTelemetry(_ item: NSMenuItem) {
+        detailedTelemetry.toggle()
+        item.state = detailedTelemetry ? .on : .off
+    }
+
+    private func logTelemetry(at now: Double, reason: String? = nil) {
+        guard let telemetry else { return }
+        let perceptionIsLive = latestPerception.map { now - $0.frameTime < 0.25 } ?? false
+        let neuralIsLive = mode == .running && (latestNeural.map { now - $0.time < 0.25 } ?? false)
+        if reason == nil {
+            guard now - lastTelemetryTime >= (detailedTelemetry ? 1.0 / 12 : 0.75),
+                  neuralIsLive || (perceptionIsLive && latestPerception?.frameID != telemetryFrameID) else { return }
+        }
+        lastTelemetryTime = now
+        telemetryFrameID = latestPerception?.frameID
+        telemetry.write(TelemetryRecord(unixTime: Date().timeIntervalSince1970, uptime: now, sessionID: sessionID,
+            state: mode.rawValue, transitionReason: reason, mouseArmed: armed,
+            perceptionLive: perceptionIsLive, neuralLive: neuralIsLive,
+            perception: perceptionIsLive ? latestPerception : nil,
+            neural: neuralIsLive || reason != nil ? latestNeural : nil,
+            runtime: meter.rates, motor: mode == .running ? recentMotor.last : nil,
+            mouseConfirmation: mode == .running ? latestMouseConfirmation : nil,
+            previewCopyMs: previewCopyMs, brainDrawMs: brainDrawMs))
     }
 
     @objc private func toggleOverlays() {
@@ -620,7 +672,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastGlow = 0
         latestNeural = nil
         rates.stringValue = ""
-        processing.async { brain.reset(); vision.reset() }
+        modelQueue.async { brain.reset() }
+        visionQueue.async { vision.reset() }
     }
 
     private func requestPlay(newParty: Bool) {
@@ -642,6 +695,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if newParty {
             if resetToggle.state == .on { resetBrain() }
             startedParty = nil
+            sessionID = UUID()
+            latestNeural = nil
         }
         allowRestart = false
         validFrames = 0
@@ -654,16 +709,18 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func halt(_ state: Mode, _ reason: String) {
         stateID = UUID()
         checkingDisplay = false
+        latestObserved = nil
         armed = false
         token = nil
         previousAim = nil
+        previousAimTime = nil
         if cursorVerified && mouseCommands > 0 {
             rates.stringValue += "\nПодтверждено команд мыши: \(mouseCommands)"
         }
         cursorVerified = false
         mouseCommands = 0
         mouse?.send(MousePacket(kind: "pause"))
-        if let brain { processing.async { brain.pause() } }
+        if let brain { neuralRunner.stop(brain) }
         setMode(state, reason)
         if state == .ended { allowRestart = true }
         logger.notice("Session: \(state.rawValue, privacy: .public). \(reason, privacy: .public)")
@@ -672,20 +729,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func tick() {
         if terminating || testingPanel != nil { return }
         let now = monotonic()
-        if let telemetry, now - lastTelemetryTime >= 0.75 {
-            lastTelemetryTime = now
-            telemetry.write(TelemetryRecord(unixTime: Date().timeIntervalSince1970, uptime: now,
-                state: mode.rawValue, mouseArmed: armed,
-                perceptionLive: latestPerception.map { now - $0.frameTime < 0.25 } ?? false,
-                neuralLive: mode == .running && (latestNeural.map { now - $0.time < 0.25 } ?? false),
-                perception: latestPerception, neural: latestNeural))
-        }
+        meter.sample(now: now, captured: capture.receivedCount(), running: mode == .running)
+        logTelemetry(at: now)
         if mode == .countdown {
             let remaining = Int(ceil(startAt - now))
             if remaining > 0 {
                 status.stringValue = "Старт через \(remaining) с"
             } else {
-                guard let target else { halt(.paused, "Старт отменён. Область захвата отсутствует."); return }
+                guard let target, let brain else { halt(.paused, "Старт отменён. Область захвата отсутствует."); return }
                 if let problem = target.inactiveReason() {
                     halt(.paused, "Старт отменён. " + problem)
                     return
@@ -699,9 +750,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let key = UUID()
                 token = key
                 armed = false
+                recentMotor.removeAll(keepingCapacity: true)
+                latestMouseConfirmation = nil
+                meter.restart(now: now, captured: capture.receivedCount())
                 mouse?.send(MousePacket(kind: "arm", token: key, target: target))
                 startedParty = startedParty ?? now
                 setMode(.running, "Ожидаю подтверждение курсора · Ctrl+Option+S — аварийная остановка")
+                neuralRunner.publish(latestObserved, render: showBrain)
+                neuralRunner.start(brain, generation: stateID) { [weak self] in self?.applyNeural($0) }
             }
         }
         if mode == .running {
@@ -719,65 +775,67 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 halt(.paused, "Потерян кадр или голова змеи. Проверьте предпросмотр."); return
             }
         }
-        guard !busy, let target, let brain, let vision, let frame = capture.frame(),
+        guard !busy, target != nil, brain != nil, let vision, let frame = capture.frame(),
               frame.time != lastSample, now - frame.time < 0.16,
               mode == .running || mode == .countdown || mode == .paused || showDiagnostic else { return }
-        let previous = lastSample
         lastSample = frame.time
-        if previous > 0, frame.time > previous {
-            let instant = 1 / (frame.time - previous)
-            smoothedFps = smoothedFps == 0 ? instant : smoothedFps * 0.86 + instant * 0.14
-        }
         busy = true
         let generation = stateID
-        let active = mode == .running
-        let render = showBrain && now - lastRendered >= 1.0 / 16
         let previewEnabled = showDiagnostic && !previewBusy && now - lastSeenTimestamp >= 1.0 / 15
-        if render { lastRendered = now }
         if previewEnabled {
             lastSeenTimestamp = now
             previewBusy = true
         }
-        processing.async { [weak self] in
+        visionQueue.async { [weak self] in
             let start = monotonic()
+            let span = runtimeSignposts.beginInterval("Vision")
             let result = vision.analyze(frame.pixels, time: frame.time)
-            let reading = active && result?.head != nil ? result.flatMap { brain.step($0.drive, render: render) } : nil
-            let processingMs = (monotonic() - start) * 1000
+            runtimeSignposts.endInterval("Vision", span)
+            let ready = monotonic()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.busy = false
                 if self.stateID == generation {
-                    self.refreshFrame(frame, result, reading, target, processingMs: processingMs)
+                    self.refreshPerception(frame, result, visionStart: start, visionReady: ready)
                 }
                 if previewEnabled {
-                    self.queuePreview(frame, result, generation, aim: self.pendingPreviewAim)
+                    self.queuePreview(frame, result, generation)
                 }
             }
         }
     }
 
-    private func queuePreview(_ frame: CapturedFrame, _ scene: VisionReading?, _ generation: UUID, aim: CGPoint?) {
+    private func queuePreview(_ frame: CapturedFrame, _ scene: VisionReading?, _ generation: UUID) {
         previewQueue.async { [weak self] in
+            let start = monotonic()
+            let span = runtimeSignposts.beginInterval("Preview copy")
             let image = frame.previewImage()
+            runtimeSignposts.endInterval("Preview copy", span)
+            let elapsed = (monotonic() - start) * 1000
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.previewBusy = false
                 guard self.stateID == generation, self.showDiagnostic, let image, let scene else { return }
                 self.preview.image = image
+                self.previewCopyMs = elapsed
                 self.preview.renderedFrame = frame
                 self.preview.reading = scene
-                self.preview.aim = aim
+                self.preview.aim = self.lastPreviewAim.flatMap { $0.frameID == frame.id ? $0.point : nil }
                 self.preview.needsDisplay = true
             }
         }
     }
 
-    private var pendingPreviewAim: CGPoint?
+    private var lastPreviewAim: (frameID: Int, point: CGPoint)?
 
-    private func refreshFrame(_ frame: CapturedFrame, _ scene: VisionReading?, _ reading: BrainReading?,
-                              _ current: Target, processingMs: Double) {
-        pendingPreviewAim = nil
-        guard let scene else { return }
+    private func refreshPerception(_ frame: CapturedFrame, _ scene: VisionReading?,
+                                   visionStart: Double, visionReady: Double) {
+        meter.perceptionFrames += 1
+        guard let scene else {
+            latestObserved = nil
+            if mode == .running { neuralRunner.publish(nil, render: showBrain) }
+            return
+        }
         if scene.head != nil {
             lastHighConfidence = frame.time
             if !scene.tracked { validFrames = min(60, validFrames + 1) }
@@ -787,15 +845,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menuFrames = scene.menu ? menuFrames + 1 : 0
             if menuFrames >= 3, mode == .running || (mode == .paused && startedParty != nil) {
                 halt(.ended, "Начните следующую партию в Safari, затем нажмите «Продолжить».")
+                return
             } else if mode == .running && monotonic() - lastHighConfidence > 0.125 {
                 halt(.paused, "Голова потеряна. Проверьте игру и подтвердите продолжение.")
+                return
             }
         }
-        let command = reading.flatMap { scene.cursor($0.angle, target: current) }
-        if let reading, !reading.glow.isEmpty {
-            brainView.update(reading.glow, elapsed: lastGlow > 0 ? frame.time - lastGlow : 0)
-            lastGlow = frame.time
-        }
+        latestObserved = ObservedFrame(frame: frame, scene: scene, generation: stateID)
+        if mode == .running { neuralRunner.publish(latestObserved, render: showBrain) }
         let world = scene.world
         let value = world.food.reduce(Float(0)) { $0 + $1.relativeValue }
         let valuable = world.food.filter(\.valuable).count
@@ -804,34 +861,69 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } ?? "—"
         visionMetrics.stringValue = String(format: "Еда %d · крупная %d · ценность %.0f · скопления %d   |   Чужие тела %d · граница %@",
                                            world.food.count, valuable, value, world.clusters.count, world.foreign.count, distance)
+        latestPerception = PerceptionSample(frameID: frame.id, frameTime: frame.time, food: world.food.count, valuableFood: valuable,
+            clusters: world.clusters.count, foreignBodies: world.foreign.count, boundarySpans: world.boundary.contour.count,
+            head: scene.head != nil, frameAgeAtVisionMs: (visionStart - frame.time) * 1000,
+            visionMs: (visionReady - visionStart) * 1000, frameAgeAtPerceptionReadyMs: (visionReady - frame.time) * 1000,
+            foreignThreat: [scene.foreignBySide.x, scene.foreignBySide.y],
+            boundaryThreat: [scene.boundaryBySide.x, scene.boundaryBySide.y], foodSectors: scene.foodSectors,
+            obstacles: scene.obstacleStimuli.sorted { $0.distanceBodyWidths < $1.distanceBodyWidths }.prefix(8).map { $0 })
+        if mode != .running {
+            let headStatus = scene.head == nil
+                ? (min(scene.width, scene.height) < 220 ? "мало деталей · увеличьте окно Safari" : "не распознана")
+                : scene.tracked ? "сопровождается" : "распознана"
+            let frozen = latestNeural == nil ? "" : "   ·   Нейронные данные заморожены"
+            metrics.stringValue = String(format: "Захват %.0f FPS   Голова %@%@", meter.rates?.captureHz ?? 0, headStatus, frozen)
+        }
+    }
+
+    private func applyNeural(_ output: NeuralOutput) {
+        let observation = output.observation
+        guard !terminating, mode == .running, stateID == observation.generation, let current = target else { return }
+        meter.neuralBatches = output.totalBatches
+        meter.simMs = output.totalSimMs
+        let frame = observation.frame, scene = observation.scene, reading = output.reading
         let now = monotonic()
         let latencyMs = (now - frame.time) * 1000
-        latestPerception = PerceptionSample(frameTime: frame.time, food: world.food.count, valuableFood: valuable,
-            clusters: world.clusters.count, foreignBodies: world.foreign.count, boundarySpans: world.boundary.contour.count,
-            head: scene.head != nil, latencyMs: latencyMs, processingMs: processingMs,
-            foreignThreat: [scene.foreignBySide.x, scene.foreignBySide.y],
-            boundaryThreat: [scene.boundaryBySide.x, scene.boundaryBySide.y])
-        var commandSent = false
-        var boostSent = false
+        guard latencyMs < 135, latestObserved?.scene.head != nil else { return }
+        latestNeural = NeuralSample(output)
+        let command = scene.cursor(reading.angle, target: current)
         if let command, let token, armed, mode == .running, current.permits(command) {
             let aim: CGPoint
-            if let previousAim, current.permits(previousAim) {
-                aim = CGPoint(x: previousAim.x + (command.x - previousAim.x) * 0.48,
-                              y: previousAim.y + (command.y - previousAim.y) * 0.48)
+            if let previousAim, let previousAimTime, current.permits(previousAim) {
+                let alpha = 1 - exp(-max(0, now - previousAimTime) / 0.024)
+                aim = CGPoint(x: previousAim.x + (command.x - previousAim.x) * alpha,
+                              y: previousAim.y + (command.y - previousAim.y) * alpha)
             } else { aim = command }
             previousAim = aim
+            previousAimTime = now
             if let mouse {
-                commandSent = true
-                boostSent = reading?.boost == true && boostToggle.state == .on
-                mouse.send(MousePacket(kind: "command", token: token, point: aim, boost: boostSent, time: frame.time))
+                commandID += 1
+                let boost = reading.boost && boostToggle.state == .on
+                let dispatchTime = monotonic()
+                if mouse.send(MousePacket(kind: "command", token: token, point: aim, boost: boost,
+                                          time: frame.time, commandID: commandID)) {
+                    recentMotor.append(MotorSample(commandID: commandID, frameID: frame.id, batchID: output.totalBatches, frameTime: frame.time,
+                        dispatchTime: dispatchTime, frameToDispatchMs: (dispatchTime - frame.time) * 1000,
+                        x: aim.x, y: aim.y, boost: boost))
+                    if recentMotor.count > 24 { recentMotor.removeFirst() }
+                }
             }
-            pendingPreviewAim = CGPoint(x: (aim.x - current.crop.minX) / current.crop.width,
-                                       y: (aim.y - current.crop.minY) / current.crop.height)
+            lastPreviewAim = (frame.id, CGPoint(x: (aim.x - current.crop.minX) / current.crop.width,
+                                               y: (aim.y - current.crop.minY) / current.crop.height))
+            if preview.renderedFrame?.id == frame.id { preview.aim = lastPreviewAim?.point }
         } else if armed && mode == .running && scene.head != nil {
             halt(.paused, "Команда вышла за безопасную область или нейронный сигнал потерян.")
+            return
         }
-        if let reading {
-            latestNeural = NeuralSample(reading, time: now, sent: commandSent, boostSent: boostSent)
+        if showBrain, !reading.glow.isEmpty {
+            let start = monotonic()
+            let span = runtimeSignposts.beginInterval("Brain view")
+            brainView.update(reading.glow, elapsed: lastGlow > 0 ? now - lastGlow : 0)
+            runtimeSignposts.endInterval("Brain view", span)
+            brainDrawMs = (monotonic() - start) * 1000
+            lastGlow = now
+        }
             let turns = reading.turnRate, escape = reading.escapeRate, s = reading.sensoryRates
             let accelerate = reading.boost && boostToggle.state == .on ? "ДА" : "нет"
             let applied = reading.appliedRates
@@ -839,16 +931,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 applied[0].x, applied[0].y, applied[1].x, applied[1].y, applied[2].x, applied[2].y,
                 s[0].x, s[0].y, s[1].x, s[1].y, s[2].x, s[2].y,
                 turns.x, turns.y, escape.x, escape.y, reading.angle, accelerate)
-            metrics.stringValue = String(format: "Кадры %.0f FPS   Модель %.2f×   Импульсы %d/1 мс модели   Контур %.0f мс   Партия %.0f с   Мышь %d",
-                smoothedFps, reading.speed, reading.spikes, latencyMs,
+            metrics.stringValue = String(format: "Захват %.0f FPS   Зрение %.0f FPS   Модель %.2f×   Импульсы %d/1 мс   Возраст кадра %.0f мс   Партия %.0f с   Мышь %d",
+                meter.rates?.captureHz ?? 0, meter.rates?.perceptionHz ?? 0,
+                meter.rates?.simulationRealtime ?? 0, reading.spikes, latencyMs,
                 startedParty.map { monotonic() - $0 } ?? 0, mouseCommands)
-        } else if mode != .running {
-            let headStatus = scene.head == nil
-                ? (min(scene.width, scene.height) < 220 ? "мало деталей · увеличьте окно Safari" : "не распознана")
-                : scene.tracked ? "сопровождается" : "распознана"
-            let frozen = latestNeural == nil ? "" : "   ·   Нейронные данные заморожены"
-            metrics.stringValue = String(format: "Захват %.0f FPS   Голова %@%@", smoothedFps, headStatus, frozen)
-        }
     }
 
     private func loadSafetyReceipt() {
@@ -956,7 +1042,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         timer?.invalidate()
         mouse?.close()
         capture.stop()
-        telemetry?.finish()
+        if let brain { neuralRunner.stop(brain) }
+        mode = .stopped
+        armed = false
+        logTelemetry(at: monotonic(), reason: "Приложение завершено.")
+        telemetry?.finish(wait: true)
         return .terminateNow
     }
 }
