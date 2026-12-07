@@ -3,6 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 project="$(pwd -P)"
 installed="$project/Droslither.app"
+probe=false
+if [[ "${1:-}" == --check ]]; then
+  probe=true
+  shift
+elif [[ $# != 0 ]]; then
+  echo "Usage: ./setup.sh [--check [probe arguments]]" >&2
+  exit 2
+fi
 bridge="${DROSLITHER_BRIDGE_DIR:-$project/src}"
 if [[ ! -f "$bridge/BrainBridge.c" || ! -f "$bridge/BrainBridge.h" ]]; then
   echo "Supply the local FlySim bridge through DROSLITHER_BRIDGE_DIR. See README.md." >&2
@@ -10,6 +18,7 @@ if [[ ! -f "$bridge/BrainBridge.c" || ! -f "$bridge/BrainBridge.h" ]]; then
 fi
 source "$project/signing.sh"
 deployment="$(deployment_directory)"
+if "$probe"; then deployment="$project/.cache"; fi
 mkdir -p "$deployment"
 build_lock="$deployment/deployment.lock"
 if ! mkdir "$build_lock"; then
@@ -23,7 +32,7 @@ if [[ -f "$registration" && "$(cat "$registration")" != "$installed" ]]; then
   cat "$registration" >&2
   exit 1
 fi
-identity="$(signing_identity)"
+if ! "$probe"; then identity="$(signing_identity)"; fi
 mkdir -p "$project/.cache"
 staging=""
 cleanup() {
@@ -44,7 +53,7 @@ if [[ -L "$installed" ]]; then
   echo "The canonical application path must not be a symlink." >&2
   exit 1
 fi
-require_idle_installation "$installed"
+if ! "$probe"; then require_idle_installation "$installed"; fi
 staging="$(/usr/bin/mktemp -d "$project/.cache/deployment.XXXXXXXX")"
 candidate="$staging/candidate"
 cache="${DROSLITHER_CACHE:-$project/.cache}"
@@ -99,18 +108,29 @@ for requirement in Path("requirements.txt").read_text().splitlines():
 fi
 app="$candidate/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" "$cache/build"
+mkdir -p "$staging/build"
 cp src/Info.plist "$app/Info.plist"
 cp "$flysim/LICENSE" "$app/Resources/FlySim-LICENSE.txt"
 cp "$cache/flywire.json" "$app/Resources/flywire.json"
 cp -c "$cache/flywire.bin" "$cache/points.bin" "$app/Resources/"
 printf 'Build UTC: %s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" > "$app/Resources/DroslitherBuild.txt"
-clang -x c -std=c11 -O3 -mmacosx-version-min=15.0 -I "$flysim/src" -c "$bridge/BrainBridge.c" -o "$cache/build/flysim.o"
-clang -x objective-c -O3 -mmacosx-version-min=15.0 -fobjc-arc -c "$flysim/src/flysim_metal.m" -o "$cache/build/metal.o"
+clang -x c -std=c11 -O3 -mmacosx-version-min=15.0 -I "$flysim/src" -c "$bridge/BrainBridge.c" -o "$staging/build/flysim.o"
+clang -x objective-c -O3 -mmacosx-version-min=15.0 -fobjc-arc -c "$flysim/src/flysim_metal.m" -o "$staging/build/metal.o"
 swiftc -swift-version 5 -target arm64-apple-macosx15.0 -O -module-cache-path "$cache/build/swift" \
   -Xcc -I -Xcc "$flysim/src" -import-objc-header "$bridge/BrainBridge.h" src/*.swift \
-  "$cache/build/flysim.o" "$cache/build/metal.o" \
+  "$staging/build/flysim.o" "$staging/build/metal.o" \
   -framework Metal -framework ScreenCaptureKit -framework SceneKit -framework Carbon \
   -o "$app/MacOS/Droslither"
+if "$probe"; then
+  cp "$project/config.json" "$staging/config.json"
+  [[ $# != 0 ]] || set -- --probe
+  case "$1" in
+    --probe|--mouse-probe|--vision-probe|--telemetry-probe|--frame-probe|--hud-probe|--layout-probe|--runtime-probe|--response-probe)
+      "$candidate/Contents/MacOS/Droslither" "$@" ;;
+    *) echo "Pass an isolated probe to --check." >&2; exit 2 ;;
+  esac
+  exit 0
+fi
 bundle_id=local.droslither.app
 requirement="identifier \"$bundle_id\" and certificate leaf = H\"$identity\""
 /usr/bin/codesign --force --sign "$identity" --timestamp=none --identifier "$bundle_id" \

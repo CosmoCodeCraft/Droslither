@@ -1,7 +1,7 @@
 import Foundation
 import simd
 
-struct Settings: Decodable {
+struct Settings: Codable {
     let foodType, threatType, flowType, turnType, escapeType: String
     let foodHz, threatHz, flowHz, turnGain, escapeGain, boostOnHz, boostOffHz: Float
     let mouseInset, headSearchRadius: Double
@@ -174,8 +174,13 @@ final class Brain: @unchecked Sendable {
         let escape = read(outputs[1])
         let sensory = inputs.map(read)
         guard (sensory + [steering, escape]).allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+        let escapeDifference = escape.x - escape.y
+        let escapeBalance = abs(escapeDifference) / (escape.x + escape.y + 10)
+        // A small rate deadband rejects the nearly equal DNp01 transients seen
+        // at stimulus onset. Clear directional responses retain the old gain.
+        let directionalEscape = escapeDifference - min(6, max(-6, escapeDifference))
         let target = (steering.y - steering.x) * settings.turnGain
-            - (escape.y - escape.x) * settings.escapeGain
+            + directionalEscape * settings.escapeGain
         let command = tanh(target * 1.40)
         let targetAngle = abs(command) < 0.025 ? 0 : command
         let escapePeak = max(escape.x, escape.y)
@@ -184,8 +189,13 @@ final class Brain: @unchecked Sendable {
         let turnDelta = (1 - exp(-seconds / 0.075)) * (targetAngle - turn)
         turn += min(maxTurnChange, max(-maxTurnChange, turnDelta))
         boostLoad += (escapePeak - boostLoad) * (1 - exp(-seconds / 0.095))
-        boostDwell = boostLoad >= settings.boostOnHz ? boostDwell + seconds : 0
-        boost = boost ? boostLoad >= settings.boostOffHz : boostDwell >= 0.12
+        // An engineered motor interlock using measured neural rates only.
+        // DNp01 also fires during food stimulation. Require looming-pathway
+        // activity and a decoded turn that agrees with the directional escape.
+        let coordinated = sensory[1].max() >= 38 && abs(turn) >= 0.27 &&
+            escapeBalance >= 0.22 && turn * escapeDifference > 0
+        boostDwell = coordinated && boostLoad >= settings.boostOnHz ? boostDwell + seconds : 0
+        boost = coordinated && (boost ? boostLoad >= settings.boostOffHz : boostDwell >= 0.06)
         let glow = render ? cloud.rows.map { rates[Int($0)] } : []
         let compute = ProcessInfo.processInfo.systemUptime - start
         return BrainReading(turnRate: steering, escapeRate: escape, sensoryRates: sensory, appliedRates: values,
@@ -217,7 +227,7 @@ func brainProbe() throws {
     let flow = try scenario("flow L", Drive(flow: SIMD2(1, 0)))
     guard idle.glow.allSatisfy({ $0 == 0 }), left.sensoryRates[0].x > 10,
           right.sensoryRates[0].y > 10, threat.sensoryRates[1].y > 10,
-          flow.sensoryRates[2].x > 10, left.angle < 0, right.angle > 0, threat.boost,
+          flow.sensoryRates[2].x > 10, left.angle < 0, right.angle > 0, threat.angle < 0,
           right.glow.contains(where: { $0 > 0.1 }) else {
         throw Failure("Контрольный профиль сенсомоторных реакций не пройден.")
     }

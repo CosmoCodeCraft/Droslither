@@ -91,8 +91,10 @@ final class BrainView: NSView {
         let decay = Float(exp(-max(0, elapsed) / 0.18))
         for index in glow.indices {
             let rate = glow[index]
-            let target = rate.isFinite ? min(1, max(0, rate / 55)) : 0
-            energy[index] = max(target, energy[index] * decay)
+            // Fixed monotonic compression maintains contrasts above 55 Hz and
+            // does not make low-rate populations brighter when others fall silent.
+            let target: Float = rate.isFinite ? log1p(max(0, rate) / 12) / log1p(500 / 12.0) : 0
+            energy[index] = max(min(1, target), energy[index] * decay)
         }
         drawCloud()
     }
@@ -313,6 +315,7 @@ final class PreviewView: NSView {
         }
         runs(world.boundary.exterior, step: 2, color: .systemRed.withAlphaComponent(0.24))
         runs(world.boundary.contour, step: 2, color: .systemRed)
+        runs(world.boundary.provisional, step: 1, color: .systemYellow.withAlphaComponent(0.72))
         runs(world.player, step: 2, color: .systemBlue.withAlphaComponent(0.56))
         runs(world.foreign.runs, step: 2, color: .systemOrange.withAlphaComponent(0.56))
         if let near = world.boundary.nearest { circles([near], radius: 4, color: .systemRed) }

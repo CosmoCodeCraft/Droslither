@@ -46,7 +46,7 @@ func encodeFood(_ particles: [FoodParticle], pose: SensoryPose, sensitivity: Flo
     let common = min(sides.x, sides.y)
     let contrast = sides - SIMD2(repeating: common)
     // Common stimulation is bounded; directional contrast keeps a separate range.
-    let baseline = 0.24 * (1 - exp(-common * sensitivity))
+    let baseline = 0.14 * (1 - exp(-common * sensitivity))
     let differential = (contrast / (contrast + SIMD2(repeating: 0.48 / sensitivity))) * (0.98 - baseline)
     return FoodStimulus(sectors: bins, sides: sides, input: differential + SIMD2(repeating: baseline))
 }
@@ -126,7 +126,7 @@ func sensoryProbe() throws {
     let symmetric = encodeFood([pellet(30, -17), pellet(30, 17)], pose: pose, sensitivity: 1.45)
     let trail = encodeFood([pellet(30, -17), pellet(38, -22), pellet(46, -27), pellet(30, 17)],
                            pose: pose, sensitivity: 1.45)
-    guard symmetric.sectors.count == 16, symmetric.input.x > 0.04,
+    guard symmetric.sectors.count == 16, symmetric.input.x > 0.025,
           abs(symmetric.input.x - symmetric.input.y) < 0.001,
           trail.input.x > trail.input.y + 0.15 else { throw Failure("Food sector symmetry or trail encoding failed.") }
 

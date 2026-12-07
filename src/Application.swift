@@ -23,16 +23,34 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let brainView = BrainView()
     private let preview = PreviewView()
     private lazy var visual = VisualPane(brain: brainView, preview: preview)
-    private let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1050, height: 780),
+    private let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1130, height: 820),
                                   styleMask: [.titled, .closable, .resizable, .miniaturizable],
                                   backing: .buffered, defer: false)
     private let safari = NSPopUpButton()
     private let status = NSTextField(labelWithString: "Загрузка")
     private let help = NSTextField(wrappingLabelWithString: "")
     private let data = NSTextField(labelWithString: "FlyWire FAFB v783")
-    private let rates = NSTextField(wrappingLabelWithString: "")
-    private let metrics = NSTextField(wrappingLabelWithString: "")
-    private let visionMetrics = NSTextField(wrappingLabelWithString: "")
+    private let dashboard = Dashboard()
+    private let recordingToggle = NSButton(checkboxWithTitle: "Запись JSONL", target: nil, action: nil)
+    private let recordingMode = NSPopUpButton()
+    private let recordingStatus = NSTextField(labelWithString: "")
+    private let settingsPanel = NSPopover()
+    private let modelPanel = NSPopover()
+    private let settingsDefaults = UserDefaults.standard
+    private let ocrQueue = DispatchQueue(label: "local.droslither.hud", qos: .utility)
+    private var score = ScoreTracker()
+    private var lastOCR = 0.0
+    private var scoreBusy = false
+    private var lastDashboard = 0.0
+    private var tracking = false
+    private var manuallyInterrupted = false
+    private var screenHint = false
+    private var recordingFailure: String?
+    private var lastObservationBatch: Int?
+    private var perceptionHistory: [PerceptionSample] = []
+    private var observationHistory: [DiagnosticLink] = []
+    private var latestDiagnostic: DiagnosticLink?
+    private var confirmedDiagnostic: DiagnosticLink?
     private let overlaysToggle = NSButton(checkboxWithTitle: "Разметка", target: nil, action: nil)
     private let previewToggle = NSButton(checkboxWithTitle: "Предпросмотр", target: nil, action: nil)
     private let boostToggle = NSButton(checkboxWithTitle: "Разрешить ускорение", target: nil, action: nil)
@@ -76,7 +94,6 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastGlow = 0.0
     private var lastHighConfidence = 0.0
     private var validFrames = 0
-    private var menuFrames = 0
     private var lastSeenTimestamp = 0.0
     private var allowRestart = false
     private var needsRecalibration = false
@@ -106,6 +123,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildUI()
         loadSafetyReceipt()
+        score.best = settingsDefaults.object(forKey: "bestLength") as? Int
+        if recordingToggle.state == .on { openRecording() }
         capture.onError = { [weak self] error in self?.halt(.failure, "Захват остановлен: \(error)") }
         preview.selected = { [weak self] point, frame in self?.sampleHead(point, frame) }
         if !visibleBrainDemo { connectMouse() }
@@ -123,6 +142,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         do {
             let settings = try Settings.load()
             self.settings = settings
+            logTelemetry(at: monotonic(), reason: "Конфигурация загружена.", event: "configuration")
             vision = Vision(radius: settings.headSearchRadius, settings: settings.perception ?? PerceptionSettings())
             modelQueue.async { [weak self] in
                 let result = Result { try Brain(Bundle.main.resourceURL!, settings: settings) }
@@ -172,9 +192,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         guard let reading else { return }
                         self.brainView.update(reading.glow, elapsed: 0.12)
                         self.brainView.setPhase(sample == 9 ? "Пауза · активность сохранена" : "Проверка активности")
-                        self.rates.stringValue = String(format: "LC10a %.1f/%.1f Гц   %@: %d мс симуляции за %.1f мс",
-                            reading.sensoryRates[0].x, reading.sensoryRates[0].y, brain.backend,
-                            reading.simulatedMilliseconds, reading.computeMilliseconds)
+                        self.help.stringValue = String(format: "Проверка 3D · LC10a %.1f/%.1f Гц · %@",
+                            reading.sensoryRates[0].x, reading.sensoryRates[0].y, brain.backend)
                     }
                 }
             }
@@ -235,7 +254,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func verifyControlLayout() throws {
         buildUI()
-        window.setContentSize(CGSize(width: 750, height: 575))
+        window.setContentSize(CGSize(width: 850, height: 690))
         previewToggle.state = .on
         togglePreview()
         guard let content = window.contentView else { throw Failure("Интерфейс не создан.") }
@@ -243,7 +262,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         func children(_ parent: NSView) -> [NSView] {
             parent.subviews + parent.subviews.flatMap(children)
         }
-        let labels = Set(["Калибровать", "Проверка мыши", "Начать", "Остановить"])
+        let labels = Set(["Ввод и экран…", "Модель…", "Начать", "Стоп автоуправления", "Запись JSONL"])
         let controls = children(content).compactMap { $0 as? NSButton }.filter { labels.contains($0.title) }
         let visible = controls.allSatisfy { button in
             let bounds = button.convert(button.bounds, to: content)
@@ -252,12 +271,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard controls.count == labels.count, visible else {
             throw Failure("Обязательные элементы не помещаются при включённом предпросмотре.")
         }
-        print("AppKit layout OK: calibration, mouse test, start and stop visible at minimum-size preview.")
+        print("AppKit layout OK: gameplay, settings and recording visible at minimum-size preview.")
     }
 
     private func buildUI() {
         window.title = "Droslither"
-        window.minSize = CGSize(width: 750, height: 600)
+        window.minSize = CGSize(width: 850, height: 710)
         window.delegate = self
         window.isReleasedWhenClosed = false
         let mainMenu = NSMenu()
@@ -273,13 +292,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("Калибровать", #selector(calibrate), "k"),
             ("Проверка мыши", #selector(testMouse), "t"),
             ("Проверка 3D", #selector(testBrainDisplay), "b"),
-            ("Журнал JSONL", #selector(toggleTelemetry), ""),
-            ("Частый журнал (до 12 Гц)", #selector(toggleDetailedTelemetry), ""),
             ("Разрешения macOS", #selector(permission), ""),
             ("Начать", #selector(begin), ""),
-            ("Пауза", #selector(pause), ""),
-            ("Продолжить", #selector(resume), ""),
-            ("Остановить", #selector(stop), "")
+            ("Пауза автоуправления", #selector(pause), ""),
+            ("Возобновить автоуправление", #selector(resume), ""),
+            ("Стоп автоуправления", #selector(stop), "")
         ] {
             let item = sessionMenu.addItem(withTitle: title, action: selector, keyEquivalent: hotkey)
             item.target = self
@@ -296,49 +313,72 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.bezelStyle = .rounded
             return item
         }
-        func row(_ views: [NSView]) -> NSStackView {
-            let stack = NSStackView(views: views)
-            stack.orientation = .horizontal
-            stack.spacing = 9
-            return stack
+        func panel(_ popover: NSPopover, _ views: [NSView], width: CGFloat) {
+            let stack = Dashboard.column(views, spacing: 8)
+            stack.edgeInsets = NSEdgeInsets(top: 13, left: 13, bottom: 13, right: 13)
+            let controller = NSViewController()
+            controller.view = stack
+            stack.widthAnchor.constraint(equalToConstant: width).isActive = true
+            popover.contentViewController = controller
+            popover.contentSize = CGSize(width: width, height: max(96, stack.fittingSize.height))
+            popover.behavior = .transient
         }
-        safari.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+        safari.widthAnchor.constraint(equalToConstant: 280).isActive = true
         safari.target = self
         safari.action = #selector(selectWindow)
         safari.addItem(withTitle: "Окно Safari")
-        let setup = row([safari, button("Обновить", #selector(refreshWindows)),
-                         button("Калибровать", #selector(calibrate)), button("Разрешения macOS", #selector(permission)),
-                         button("Проверка мыши", #selector(testMouse))])
         let start = button("Начать", #selector(begin))
         start.bezelColor = .systemTeal
-        let actions = row([start, button("Пауза", #selector(pause)),
-                           button("Продолжить", #selector(resume)), button("Остановить", #selector(stop)),
-                           button("Сбросить мозг", #selector(reset)), button("Завершить", #selector(quit))])
+        let actions = Dashboard.row([start, button("Пауза", #selector(pause)),
+            button("Возобновить", #selector(resume)), button("Стоп автоуправления", #selector(stop)),
+            NSView(), button("Ввод и экран…", #selector(openInputSettings)), button("Модель…", #selector(openModelSettings))])
         previewToggle.target = self; previewToggle.action = #selector(togglePreview)
         renderToggle.target = self; renderToggle.action = #selector(toggleRender); renderToggle.state = .on
         overlaysToggle.target = self; overlaysToggle.action = #selector(toggleOverlays); overlaysToggle.state = .on
-        resetToggle.state = .on
+        resetToggle.state = settingsDefaults.object(forKey: "resetBetweenGames") as? Bool == false ? .off : .on
+        resetToggle.target = self; resetToggle.action = #selector(changeModelPreference)
         boostToggle.state = .off
-        let options = row([renderToggle, previewToggle, overlaysToggle, boostToggle, resetToggle])
-        status.font = .systemFont(ofSize: 21, weight: .semibold)
-        data.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        panel(settingsPanel, [safari, Dashboard.row([button("Обновить", #selector(refreshWindows)),
+            button("Калибровать", #selector(calibrate))]),
+            Dashboard.row([button("Разрешения macOS", #selector(permission)), button("Проверка мыши", #selector(testMouse))]),
+            Dashboard.row([previewToggle, overlaysToggle]), boostToggle], width: 330)
+        func note(_ value: String) -> NSTextField {
+            let text = NSTextField(wrappingLabelWithString: value)
+            text.preferredMaxLayoutWidth = 297
+            text.font = .systemFont(ofSize: 11)
+            text.textColor = .secondaryLabelColor
+            return text
+        }
+        panel(modelPanel, [renderToggle, resetToggle, note("Автосброс применяется при начале следующей партии. Пауза сохраняет состояние."),
+            button("Сбросить модель сейчас", #selector(reset)),
+            note("Немедленный сброс очищает активность в остановленной модели. Калибровка игры сохраняется."),
+            note("Яркость точек соответствует частоте импульсов. Шкала фиксирована до 500 Гц."),
+            button("Проверка 3D без управления", #selector(testBrainDisplay))], width: 330)
+        recordingToggle.target = self; recordingToggle.action = #selector(toggleTelemetry)
+        recordingToggle.state = settingsDefaults.object(forKey: "recordingEnabled") as? Bool == false ? .off : .on
+        recordingMode.addItems(withTitles: ["Обычная · 1,3 Гц", "Подробная · до 12 Гц"])
+        recordingMode.selectItem(at: settingsDefaults.bool(forKey: "detailedRecording") ? 1 : 0)
+        recordingMode.target = self; recordingMode.action = #selector(toggleDetailedTelemetry)
+        detailedTelemetry = recordingMode.indexOfSelectedItem == 1
+        recordingStatus.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        recordingStatus.lineBreakMode = .byTruncatingTail
+        recordingStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let recording = Dashboard.row([recordingToggle, recordingMode, button("Открыть журнал", #selector(openLog)), recordingStatus])
+        data.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         data.textColor = .secondaryLabelColor
-        rates.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        metrics.font = rates.font
-        visionMetrics.font = rates.font
-        help.font = .systemFont(ofSize: 13)
+        help.font = .systemFont(ofSize: 12)
         help.textColor = .secondaryLabelColor
         help.maximumNumberOfLines = 2
-        let keys = NSTextField(labelWithString: "Ctrl+Option  P Пауза   R Продолжить   S Стоп   Q Выход   1 / 2 Углы   3 Образец головы")
+        help.heightAnchor.constraint(equalToConstant: 33).isActive = true
+        let keys = NSTextField(labelWithString: "Ctrl+Option  P Пауза   R Возобновить   S Стоп   Q Выход   1 / 2 Углы   3 Образец головы")
         keys.textColor = .secondaryLabelColor
-        keys.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        visual.setContentHuggingPriority(.defaultLow, for: .vertical)
+        keys.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
         preview.isHidden = true
-        visual.heightAnchor.constraint(greaterThanOrEqualToConstant: 160).withPriority(.defaultHigh)
-        let stack = NSStackView(views: [visual, status, data, help, actions, setup, options, visionMetrics, rates, metrics, keys])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 7
+        visual.setContentHuggingPriority(.defaultLow, for: .vertical)
+        visual.heightAnchor.constraint(greaterThanOrEqualToConstant: 155).withPriority(.defaultHigh)
+        let strips = [dashboard.metricStrip(), dashboard.stateStrip(), visual, dashboard.rateTables(),
+                      help, actions, recording]
+        let stack = Dashboard.column([data] + strips + [keys], spacing: 9)
         stack.edgeInsets = NSEdgeInsets(top: 13, left: 16, bottom: 13, right: 16)
         let content = NSView()
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -347,13 +387,22 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
                                      stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
                                      stack.topAnchor.constraint(equalTo: content.topAnchor),
-                                     stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-                                     visual.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -32),
-                                     visual.heightAnchor.constraint(lessThanOrEqualTo: content.heightAnchor, constant: -260),
-                                     help.widthAnchor.constraint(equalTo: visual.widthAnchor),
-                                     rates.widthAnchor.constraint(equalTo: visual.widthAnchor),
-                                     metrics.widthAnchor.constraint(equalTo: visual.widthAnchor),
-                                     visionMetrics.widthAnchor.constraint(equalTo: visual.widthAnchor)])
+                                     stack.bottomAnchor.constraint(equalTo: content.bottomAnchor)] +
+                                    strips.map { $0.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -32) })
+        refreshDashboard(at: monotonic())
+    }
+
+    @objc private func openInputSettings(_ sender: NSButton) {
+        settingsPanel.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    @objc private func openModelSettings(_ sender: NSButton) {
+        modelPanel.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    @objc private func changeModelPreference() {
+        settingsDefaults.set(resetToggle.state == .on, forKey: "resetBetweenGames")
+        logTelemetry(at: monotonic(), reason: "Изменён автосброс модели.", event: "configuration")
     }
 
     private func setMode(_ new: Mode, _ reason: String) {
@@ -410,6 +459,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     latestMouseConfirmation = MouseConfirmation(motor: motor, postedAt: postedAt,
                         confirmedAt: notice.time, frameToPostMs: (postedAt - motor.frameTime) * 1000,
                         frameToCursorConfirmationMs: (notice.time - motor.frameTime) * 1000)
+                    if var trace = observationHistory.last(where: { $0.motor?.commandID == commandID }) {
+                        trace.confirmation = latestMouseConfirmation
+                        confirmedDiagnostic = trace
+                    }
                 }
                 if notice.cursorVerified && !cursorVerified {
                     help.stringValue = "Курсор подтверждён · Ctrl+Option+S — аварийная остановка"
@@ -420,6 +473,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if testingPanel != nil {
                 finishMouseTest(notice.detail)
             } else if mode == .running || mode == .countdown {
+                manuallyInterrupted = notice.detail.localizedCaseInsensitiveContains("ручн")
                 halt(.paused, notice.detail)
             }
         case "pause":
@@ -522,6 +576,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func clearCalibration(_ message: String) {
         halt(.ready, message)
         capture.stop()
+        score.clear()
+        tracking = false
+        screenHint = false
+        manuallyInterrupted = false
+        latestPerception = nil
+        perceptionHistory.removeAll()
         target = nil
         needsRecalibration = false
         corner = nil
@@ -605,47 +665,150 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !showBrain { brainDrawMs = nil }
     }
 
-    @objc private func toggleTelemetry(_ item: NSMenuItem) {
-        if let telemetry {
-            telemetry.finish()
-            self.telemetry = nil
-            item.state = .off
-            help.stringValue = "Журнал выключен."
+    @objc private func toggleTelemetry() {
+        let enabled = recordingToggle.state == .on
+        settingsDefaults.set(enabled, forKey: "recordingEnabled")
+        if enabled {
+            openRecording()
         } else {
-            do {
-                telemetry = try Telemetry()
-                item.state = .on
-                help.stringValue = "Журнал: ~/Library/Logs/Droslither/telemetry.jsonl"
-                logTelemetry(at: monotonic(), reason: "Журнал включён.")
-            } catch {
-                help.stringValue = "Журнал недоступен: \(error.localizedDescription)"
+            logTelemetry(at: monotonic(), reason: "Запись выключена.", event: "recording")
+            telemetry?.finish()
+            telemetry = nil
+            recordingFailure = nil
+        }
+    }
+
+    private func openRecording() {
+        guard telemetry == nil else { return }
+        do {
+            telemetry = try Telemetry()
+            recordingFailure = nil
+            logTelemetry(at: monotonic(), reason: "Запись включена.", event: "recording")
+        } catch { recordingFailure = error.localizedDescription }
+    }
+
+    @objc private func toggleDetailedTelemetry() {
+        detailedTelemetry = recordingMode.indexOfSelectedItem == 1
+        settingsDefaults.set(detailedTelemetry, forKey: "detailedRecording")
+        logTelemetry(at: monotonic(), reason: "Частота записи изменена.", event: "configuration")
+    }
+
+    @objc private func openLog() {
+        if FileManager.default.fileExists(atPath: Telemetry.url.path) {
+            if let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") {
+                NSWorkspace.shared.open([Telemetry.url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([Telemetry.url])
+            }
+        } else {
+            help.stringValue = "Файл появится после включения записи."
+        }
+    }
+
+    private func gameScreen(at now: Double) -> GameScreen {
+        if score.screen == .ended { return .ended }
+        if screenHint || (score.screen == .menu && now - score.lastRead < 2) { return .menu }
+        if manuallyInterrupted { return .interrupted }
+        if tracking, now - lastHighConfidence < 0.25 { return .active }
+        return target != nil && (startedParty != nil || score.screen == .active) ? .tracking : .unknown
+    }
+
+    private func scoreSnapshot(at now: Double) -> ScoreSample {
+        score.snapshot(at: now, screen: gameScreen(at: now), fallbackStart: startedParty)
+    }
+
+    private func scheduleHUD(at now: Double) {
+        guard !scoreBusy, target != nil, now - lastOCR >= 0.68, let frame = capture.frame(), now - frame.time < 0.25 else { return }
+        scoreBusy = true
+        lastOCR = now
+        let center = !tracking || screenHint || mode == .ended || score.screen == .menu || now - score.lastRead > 1.5
+        let targetID = target?.id
+        let crop = target?.crop
+        Task { [weak self] in
+            guard let self else { return }
+            let (hud, menu) = await self.capture.hudImages(center: center)
+            self.ocrQueue.async {
+                let reading = HUDRecognition.interpret(score: HUDRecognition.readText(hud), center: HUDRecognition.readText(menu))
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.scoreBusy = false
+                    guard !self.terminating, self.target?.id == targetID, self.target?.crop == crop,
+                          monotonic() - now < 1.8 else { return }
+                    let best = self.score.best
+                    let changed = self.score.ingest(reading, at: now)
+                    if self.score.best != best { self.settingsDefaults.set(self.score.best, forKey: "bestLength") }
+                    if changed, self.score.screen == .ended {
+                        self.halt(.ended, "Игра окончена. Начните новую партию в Safari и подтвердите запуск.")
+                    } else if changed, self.score.screen == .menu, [.running, .countdown].contains(self.mode) {
+                        self.halt(.paused, "Открыто меню игры. Для запуска вернитесь в игру.")
+                    }
+                }
             }
         }
     }
 
-    @objc private func toggleDetailedTelemetry(_ item: NSMenuItem) {
-        detailedTelemetry.toggle()
-        item.state = detailedTelemetry ? .on : .off
+    private func refreshDashboard(at now: Double) {
+        let score = scoreSnapshot(at: now)
+        let runtime = meter.rates
+        let latency = latestMouseConfirmation.flatMap { now - $0.confirmedAt < 1.5 ? $0.frameToCursorConfirmationMs : nil }
+        let seconds = score.durationSeconds.map { Int(max(0, $0)) }
+        let duration = seconds.map { String(format: "%02d:%02d", $0 / 60, $0 % 60) }
+        let gain = score.gain.map { String(format: "%+d", $0) }
+        let health = telemetry?.status()
+        let failure = health?.failure ?? recordingFailure
+        let recordingActive = telemetry != nil && failure == nil
+        let frequency = health?.rate.map { String(format: "%.1f Гц", $0) } ?? "ожидание"
+        let dropped = health?.dropped ?? 0
+        let recordingDetail = failure ?? (recordingActive
+            ? "Запись · " + frequency + (dropped > 0 ? " · пропущено \(dropped)" : "")
+            : "Запись выключена")
+        if recordingStatus.stringValue != recordingDetail { recordingStatus.stringValue = recordingDetail }
+        recordingStatus.textColor = failure == nil ? .secondaryLabelColor : .systemOrange
+        recordingStatus.toolTip = failure
+        let neuralLive = mode == .running && (latestNeural.map { now - $0.time < 0.25 } ?? false)
+        let model = checkingDisplay ? "Проверка 3D" : mode == .loading ? "Загрузка" : neuralLive ? "Вычисляется"
+            : latestNeural != nil ? "Пауза · снимок" : "Ожидание"
+        let automatic = armed && mode == .running ? "Активно" : mode == .countdown ? status.stringValue
+            : mode == .paused ? "Пауза · выключено" : "Выключено"
+        let motor = latestDiagnostic?.motor
+        dashboard.show(metrics: [score.length?.formatted(), gain, score.best?.formatted(), duration,
+            neuralLive ? runtime?.simulationRealtime.map { String(format: "%.2f", $0) } : nil,
+            runtime.map { String(format: "%.1f", $0.perceptionHz) },
+            latency.map { String(format: "%.0f", $0) }].map { $0 ?? "—" },
+            states: [score.screen.rawValue, automatic, model, failure != nil ? "Ошибка" : recordingActive ? "Включена" : "Выключена"],
+            neural: latestNeural, outputValues: [
+                latestNeural.map { String(format: "%+.2f", $0.steering) } ?? "—",
+                armed && mode == .running ? (motor.map { $0.boost ? "Вкл." : "Выкл." } ?? "—") : "Выкл.",
+                latestNeural?.spikesInLastTick.formatted() ?? "—", score.rank?.formatted() ?? "—",
+                score.finalLength?.formatted() ?? "—"], live: neuralLive)
     }
 
-    private func logTelemetry(at now: Double, reason: String? = nil) {
+    private func logTelemetry(at now: Double, reason: String? = nil, event: String? = nil) {
         guard let telemetry else { return }
-        let perceptionIsLive = latestPerception.map { now - $0.frameTime < 0.25 } ?? false
-        let neuralIsLive = mode == .running && (latestNeural.map { now - $0.time < 0.25 } ?? false)
+        let diagnostic = latestDiagnostic.flatMap { trace in
+            mode == .running && now - trace.neural.time < 0.25 ? trace : nil
+        }
+        let percept = diagnostic == nil
+            ? latestPerception.flatMap { now - $0.frameTime < 0.25 ? $0 : nil } : diagnostic?.perception
         if reason == nil {
             guard now - lastTelemetryTime >= (detailedTelemetry ? 1.0 / 12 : 0.75),
-                  neuralIsLive || (perceptionIsLive && latestPerception?.frameID != telemetryFrameID) else { return }
+                  diagnostic?.neural.batchID != lastObservationBatch || percept?.frameID != telemetryFrameID,
+                  diagnostic != nil || percept != nil else { return }
         }
         lastTelemetryTime = now
-        telemetryFrameID = latestPerception?.frameID
+        telemetryFrameID = percept?.frameID
+        lastObservationBatch = diagnostic?.neural.batchID
+        let confirmed = confirmedDiagnostic.flatMap { trace in
+            trace.confirmation.map { mode == .running && now - $0.confirmedAt < 0.5 } == true ? trace : nil
+        }
         telemetry.write(TelemetryRecord(unixTime: Date().timeIntervalSince1970, uptime: now, sessionID: sessionID,
             state: mode.rawValue, transitionReason: reason, mouseArmed: armed,
-            perceptionLive: perceptionIsLive, neuralLive: neuralIsLive,
-            perception: perceptionIsLive ? latestPerception : nil,
-            neural: neuralIsLive || reason != nil ? latestNeural : nil,
-            runtime: meter.rates, motor: mode == .running ? recentMotor.last : nil,
-            mouseConfirmation: mode == .running ? latestMouseConfirmation : nil,
-            previewCopyMs: previewCopyMs, brainDrawMs: brainDrawMs))
+            perceptionLive: percept != nil, neuralLive: diagnostic != nil, perception: percept,
+            neural: diagnostic?.neural, runtime: meter.rates, motor: diagnostic?.motor,
+            mouseConfirmation: confirmed.flatMap { $0.motor?.commandID == diagnostic?.motor?.commandID ? $0.confirmation : nil },
+            previewCopyMs: previewCopyMs, brainDrawMs: brainDrawMs, score: scoreSnapshot(at: now),
+            configuration: reason != nil ? settings : nil, confirmedObservation: confirmed, event: event,
+            automaticModelReset: resetToggle.state == .on, accelerationAllowed: boostToggle.state == .on))
     }
 
     @objc private func toggleOverlays() {
@@ -663,15 +826,17 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc private func reset() {
         guard mode != .running, mode != .countdown, !checkingDisplay, testingPanel == nil else { return }
-        resetBrain()
+        resetBrain(event: "manual_reset")
+        modelPanel.close()
     }
 
-    private func resetBrain() {
+    private func resetBrain(event: String) {
         guard let brain, let vision else { return }
         brainView.resetActivity()
         lastGlow = 0
         latestNeural = nil
-        rates.stringValue = ""
+        latestDiagnostic = nil
+        logTelemetry(at: monotonic(), reason: "Нейронное состояние сброшено.", event: event)
         modelQueue.async { brain.reset() }
         visionQueue.async { vision.reset() }
     }
@@ -693,14 +858,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         if newParty {
-            if resetToggle.state == .on { resetBrain() }
             startedParty = nil
             sessionID = UUID()
+            if resetToggle.state == .on { resetBrain(event: "automatic_reset") }
             latestNeural = nil
         }
         allowRestart = false
         validFrames = 0
-        menuFrames = 0
+        manuallyInterrupted = false
         startAt = monotonic() + 4.0
         stateID = UUID()
         setMode(.countdown, "Переключитесь в выбранное окно Safari и оставьте игру на переднем плане.")
@@ -714,9 +879,6 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         token = nil
         previousAim = nil
         previousAimTime = nil
-        if cursorVerified && mouseCommands > 0 {
-            rates.stringValue += "\nПодтверждено команд мыши: \(mouseCommands)"
-        }
         cursorVerified = false
         mouseCommands = 0
         mouse?.send(MousePacket(kind: "pause"))
@@ -730,6 +892,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if terminating || testingPanel != nil { return }
         let now = monotonic()
         meter.sample(now: now, captured: capture.receivedCount(), running: mode == .running)
+        scheduleHUD(at: now)
+        if now - lastDashboard >= 0.125 {
+            lastDashboard = now
+            refreshDashboard(at: now)
+        }
         logTelemetry(at: now)
         if mode == .countdown {
             let remaining = Int(ceil(startAt - now))
@@ -752,6 +919,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 armed = false
                 recentMotor.removeAll(keepingCapacity: true)
                 latestMouseConfirmation = nil
+                latestDiagnostic = nil
+                confirmedDiagnostic = nil
+                observationHistory.removeAll(keepingCapacity: true)
                 meter.restart(now: now, captured: capture.receivedCount())
                 mouse?.send(MousePacket(kind: "arm", token: key, target: target))
                 startedParty = startedParty ?? now
@@ -781,6 +951,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastSample = frame.time
         busy = true
         let generation = stateID
+        let knownMenu = (score.screen == .ended || score.screen == .menu) && now - score.lastRead < 2
         let previewEnabled = showDiagnostic && !previewBusy && now - lastSeenTimestamp >= 1.0 / 15
         if previewEnabled {
             lastSeenTimestamp = now
@@ -789,7 +960,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         visionQueue.async { [weak self] in
             let start = monotonic()
             let span = runtimeSignposts.beginInterval("Vision")
-            let result = vision.analyze(frame.pixels, time: frame.time)
+            let result = vision.analyze(frame.pixels, time: frame.time, menu: knownMenu)
             runtimeSignposts.endInterval("Vision", span)
             let ready = monotonic()
             DispatchQueue.main.async { [weak self] in
@@ -836,31 +1007,25 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if mode == .running { neuralRunner.publish(nil, render: showBrain) }
             return
         }
-        if scene.head != nil {
+        screenHint = scene.menu && !((score.screen == .active) && monotonic() - score.lastRead < 1)
+        tracking = scene.head != nil && !scene.menu
+        if tracking {
             lastHighConfidence = frame.time
             if !scene.tracked { validFrames = min(60, validFrames + 1) }
-            menuFrames = 0
         } else {
             validFrames = 0
-            menuFrames = scene.menu ? menuFrames + 1 : 0
-            if menuFrames >= 3, mode == .running || (mode == .paused && startedParty != nil) {
-                halt(.ended, "Начните следующую партию в Safari, затем нажмите «Продолжить».")
-                return
-            } else if mode == .running && monotonic() - lastHighConfidence > 0.125 {
-                halt(.paused, "Голова потеряна. Проверьте игру и подтвердите продолжение.")
-                return
+            latestObserved = nil
+            if mode == .running { neuralRunner.publish(nil, render: showBrain) }
+            if mode == .running && (scene.menu || monotonic() - lastHighConfidence > 0.125) {
+                halt(.paused, scene.menu ? "Открыто меню игры." : "Голова потеряна. Проверьте игру и подтвердите продолжение.")
             }
         }
-        latestObserved = ObservedFrame(frame: frame, scene: scene, generation: stateID)
-        if mode == .running { neuralRunner.publish(latestObserved, render: showBrain) }
+        if tracking {
+            latestObserved = ObservedFrame(frame: frame, scene: scene, generation: stateID)
+            if mode == .running { neuralRunner.publish(latestObserved, render: showBrain) }
+        }
         let world = scene.world
-        let value = world.food.reduce(Float(0)) { $0 + $1.relativeValue }
         let valuable = world.food.filter(\.valuable).count
-        let distance = scene.head.flatMap { head in
-            world.boundary.nearest.map { String(format: "%.1f", simd_distance(head, $0) / scene.scale) }
-        } ?? "—"
-        visionMetrics.stringValue = String(format: "Еда %d · крупная %d · ценность %.0f · скопления %d   |   Чужие тела %d · граница %@",
-                                           world.food.count, valuable, value, world.clusters.count, world.foreign.count, distance)
         latestPerception = PerceptionSample(frameID: frame.id, frameTime: frame.time, food: world.food.count, valuableFood: valuable,
             clusters: world.clusters.count, foreignBodies: world.foreign.count, boundarySpans: world.boundary.contour.count,
             head: scene.head != nil, frameAgeAtVisionMs: (visionStart - frame.time) * 1000,
@@ -868,12 +1033,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             foreignThreat: [scene.foreignBySide.x, scene.foreignBySide.y],
             boundaryThreat: [scene.boundaryBySide.x, scene.boundaryBySide.y], foodSectors: scene.foodSectors,
             obstacles: scene.obstacleStimuli.sorted { $0.distanceBodyWidths < $1.distanceBodyWidths }.prefix(8).map { $0 })
-        if mode != .running {
-            let headStatus = scene.head == nil
-                ? (min(scene.width, scene.height) < 220 ? "мало деталей · увеличьте окно Safari" : "не распознана")
-                : scene.tracked ? "сопровождается" : "распознана"
-            let frozen = latestNeural == nil ? "" : "   ·   Нейронные данные заморожены"
-            metrics.stringValue = String(format: "Захват %.0f FPS   Голова %@%@", meter.rates?.captureHz ?? 0, headStatus, frozen)
+        if let latestPerception {
+            perceptionHistory.append(latestPerception)
+            if perceptionHistory.count > 24 { perceptionHistory.removeFirst() }
         }
     }
 
@@ -886,7 +1048,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let now = monotonic()
         let latencyMs = (now - frame.time) * 1000
         guard latencyMs < 135, latestObserved?.scene.head != nil else { return }
-        latestNeural = NeuralSample(output)
+        let neural = NeuralSample(output)
+        latestNeural = neural
+        var diagnostic = DiagnosticLink(perception: perceptionHistory.last(where: { $0.frameID == frame.id }), neural: neural)
         let command = scene.cursor(reading.angle, target: current)
         if let command, let token, armed, mode == .running, current.permits(command) {
             let aim: CGPoint
@@ -906,6 +1070,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     recentMotor.append(MotorSample(commandID: commandID, frameID: frame.id, batchID: output.totalBatches, frameTime: frame.time,
                         dispatchTime: dispatchTime, frameToDispatchMs: (dispatchTime - frame.time) * 1000,
                         x: aim.x, y: aim.y, boost: boost))
+                    diagnostic.motor = recentMotor.last
                     if recentMotor.count > 24 { recentMotor.removeFirst() }
                 }
             }
@@ -924,17 +1089,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             brainDrawMs = (monotonic() - start) * 1000
             lastGlow = now
         }
-            let turns = reading.turnRate, escape = reading.escapeRate, s = reading.sensoryRates
-            let accelerate = reading.boost && boostToggle.state == .on ? "ДА" : "нет"
-            let applied = reading.appliedRates
-            rates.stringValue = String(format: "Стимул, Гц Л/П  Еда %.0f/%.0f  Угроза %.0f/%.0f  Поток %.0f/%.0f\nАктивность, Гц Л/П  LC %.0f/%.0f  LPLC %.0f/%.0f  T %.0f/%.0f  DNa %.1f/%.1f  DNp %.1f/%.1f\nПоворот %+.2f   Ускорение %@",
-                applied[0].x, applied[0].y, applied[1].x, applied[1].y, applied[2].x, applied[2].y,
-                s[0].x, s[0].y, s[1].x, s[1].y, s[2].x, s[2].y,
-                turns.x, turns.y, escape.x, escape.y, reading.angle, accelerate)
-            metrics.stringValue = String(format: "Захват %.0f FPS   Зрение %.0f FPS   Модель %.2f×   Импульсы %d/1 мс   Возраст кадра %.0f мс   Партия %.0f с   Мышь %d",
-                meter.rates?.captureHz ?? 0, meter.rates?.perceptionHz ?? 0,
-                meter.rates?.simulationRealtime ?? 0, reading.spikes, latencyMs,
-                startedParty.map { monotonic() - $0 } ?? 0, mouseCommands)
+        latestDiagnostic = diagnostic
+        if diagnostic.motor != nil {
+            observationHistory.append(diagnostic)
+            if observationHistory.count > 24 { observationHistory.removeFirst() }
+        }
     }
 
     private func loadSafetyReceipt() {

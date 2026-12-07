@@ -58,8 +58,16 @@ struct MouseConfirmation: Encodable {
     let postedAt, confirmedAt, frameToPostMs, frameToCursorConfirmationMs: Double
 }
 
+struct DiagnosticLink: Encodable {
+    let perception: PerceptionSample?
+    let neural: NeuralSample
+    var motor: MotorSample?
+    var confirmation: MouseConfirmation?
+}
+
 struct TelemetryRecord: Encodable {
-    let schemaVersion = 2
+    let schemaVersion = 3
+    let applicationVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
     let unixTime, uptime: Double
     let sessionID: UUID
     let state: String
@@ -71,24 +79,42 @@ struct TelemetryRecord: Encodable {
     let motor: MotorSample?
     let mouseConfirmation: MouseConfirmation?
     let previewCopyMs, brainDrawMs: Double?
+    var score: ScoreSample? = nil
+    var configuration: Settings? = nil
+    var confirmedObservation: DiagnosticLink? = nil
+    var event: String? = nil
+    var automaticModelReset: Bool? = nil
+    var accelerationAllowed: Bool? = nil
+}
+
+struct RecordingHealth {
+    var dropped = 0
+    var rate: Double?
+    var failure: String?
 }
 
 final class Telemetry: @unchecked Sendable {
     private let queue = DispatchQueue(label: "local.droslither.telemetry", qos: .utility)
-    private let handle: FileHandle
+    private var handle: FileHandle
+    private let file: URL
+    private var length: UInt64
+    private static let maxBytes: UInt64 = 12 * 1024 * 1024
     private let encoder = JSONEncoder()
     private let lock = NSLock()
     private var pending: [TelemetryRecord] = []
     private var draining = false
     private var closed = false
     private var dropped = 0
+    private var health = RecordingHealth()
+    private var writeTimes: [Double] = []
 
     static var url: URL {
         FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Logs/Droslither/telemetry.jsonl")
+            .appendingPathComponent("Logs/Droslither/telemetry-0.5.jsonl")
     }
 
     init(url: URL = Telemetry.url) throws {
+        self.file = url
         let files = FileManager.default
         try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
                                   attributes: [.posixPermissions: 0o700])
@@ -96,7 +122,15 @@ final class Telemetry: @unchecked Sendable {
             _ = files.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
         handle = try FileHandle(forWritingTo: url)
-        try handle.seekToEnd()
+        length = try handle.seekToEnd()
+    }
+
+    func status() -> RecordingHealth {
+        lock.withLock {
+            var result = health
+            if let last = writeTimes.last, monotonic() - last > 2 { result.rate = nil }
+            return result
+        }
     }
 
     func write(_ record: TelemetryRecord) {
@@ -106,6 +140,7 @@ final class Telemetry: @unchecked Sendable {
                 let index = pending.firstIndex(where: { $0.transitionReason == nil }) ?? 0
                 pending.remove(at: index)
                 dropped += 1
+                health.dropped += 1
             }
             pending.append(record)
             if draining { return false }
@@ -128,15 +163,38 @@ final class Telemetry: @unchecked Sendable {
             do {
                 var data = Data()
                 if skipped > 0 {
-                    data.append(contentsOf: "{\"schemaVersion\":2,\"droppedRecords\":\(skipped)}\n".utf8)
+                    data.append(contentsOf: "{\"schemaVersion\":3,\"droppedRecords\":\(skipped)}\n".utf8)
                 }
                 for record in records {
                     data.append(try encoder.encode(record))
                     data.append(10)
                 }
+                if length + UInt64(data.count) > Self.maxBytes {
+                    try handle.close()
+                    let previous = file.deletingPathExtension().appendingPathExtension("previous.jsonl")
+                    let files = FileManager.default
+                    if files.fileExists(atPath: previous.path) { try files.removeItem(at: previous) }
+                    try files.moveItem(at: file, to: previous)
+                    guard files.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                    else { throw Failure("Не удалось создать новый файл журнала.") }
+                    handle = try FileHandle(forWritingTo: file)
+                    length = 0
+                }
                 try handle.write(contentsOf: data)
+                length += UInt64(data.count)
+                lock.withLock {
+                    let now = monotonic()
+                    writeTimes.append(contentsOf: records.map(\.uptime))
+                    writeTimes.removeAll { now - $0 > 4 }
+                    if let first = writeTimes.first, let last = writeTimes.last, last - first >= 0.65 {
+                        health.rate = Double(writeTimes.count - 1) / (last - first)
+                    }
+                }
             } catch {
-                lock.withLock { closed = true; pending.removeAll(); draining = false }
+                lock.withLock {
+                    closed = true; pending.removeAll(); draining = false
+                    health.failure = error.localizedDescription
+                }
                 return
             }
         }
@@ -164,7 +222,7 @@ func telemetryProbe() throws {
         perception: nil, neural: nil, runtime: nil, motor: nil, mouseConfirmation: nil, previewCopyMs: nil, brainDrawMs: nil))
     writer.finish(wait: true)
     let json = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
-    guard json?["schemaVersion"] as? Int == 2, json?["sessionID"] as? String == id.uuidString,
+    guard json?["schemaVersion"] as? Int == 3, json?["sessionID"] as? String == id.uuidString,
           json?["neuralLive"] as? Bool == false, json?["transitionReason"] as? String == "Проверка"
     else { throw Failure("JSONL transition or shutdown flush failed.") }
     print("JSONL OK: session, paused state, transition reason and shutdown flush.")

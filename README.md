@@ -28,8 +28,8 @@ This repository contains the independently written macOS application source and 
 
 ## Первый запуск игры
 
-1. Нажмите **Проверка мыши** и оставьте указатель в покое на две секунды. В синем окне приложение проверяет нажатие и отпускание кнопки по таймеру. После сообщения об успешной проверке нажмите **Ctrl+Option+S**, чтобы подтвердить действие аварийной клавиши. Проверка сохраняется для этой сборки. Калибровка и тест также доступны через меню **Сеанс**.
-2. Выберите игровое окно Safari и нажмите **Калибровать**. В Safari наведите курсор чуть внутрь верхнего левого угла игрового поля, нажмите **Ctrl+Option+1**, затем укажите нижний правый угол через **Ctrl+Option+2**. Оставьте панели Safari и macOS за границей области.
+1. Откройте **Ввод и экран… → Проверка мыши** и оставьте указатель в покое на две секунды. В синем окне приложение проверяет нажатие и отпускание кнопки по таймеру. После сообщения об успешной проверке нажмите **Ctrl+Option+S**, чтобы подтвердить действие аварийной клавиши. Проверка сохраняется для этой сборки. Калибровка и тест также доступны через меню **Сеанс**.
+2. Откройте **Ввод и экран…**, выберите игровое окно Safari и нажмите **Калибровать**. В Safari наведите курсор чуть внутрь верхнего левого угла игрового поля, нажмите **Ctrl+Option+1**, затем укажите нижний правый угол через **Ctrl+Option+2**. Оставьте панели Safari и macOS за границей области.
 3. Начните партию вручную. Наведите указатель на цветную часть головы рядом с глазами и нажмите **Ctrl+Option+3**. Этот образец можно также снять щелчком по голове в предпросмотре. Бирюзовая отметка показывает распознанную голову, жёлтая — короткое сопровождение при частичном перекрытии. Розовая линия показывает рассчитанное направление. Статус «Курсор подтверждён» и счётчик «Мышь» появляются после сверки положения системного курсора.
 4. Нажмите **Начать** и за четыре секунды переключитесь в игру. Можно запустить отсчёт прямо в активном Safari через Ctrl+Option+R. Двигайте курсор вручную в любой момент, чтобы поставить управление на паузу. Образец головы и область сохраняются, пока геометрия окна остаётся прежней. Ускорение включается отдельным флажком.
 5. Следующую партию начинайте вручную и снова подтверждайте управление. При смене размера, монитора, масштаба браузера или внешнего вида игры обновите калибровку. Если у новой змеи другой цвет, снимите новый образец головы.
@@ -95,3 +95,32 @@ A short Metal replay reused a saved screen frame with 30 Hz input and 60 Hz poll
 | Independent clocks | On | 0.999× | 29.7 Hz | 35.6 ms |
 
 Use `./run.sh --probe` for the local smoke checks and `./run.sh --runtime-probe path cropX cropY cropW cropH sampleX sampleY outputWidth 2` for the paired replay. Gameplay throughput and mouse confirmation latency require a live session.
+
+
+## 0.5.0
+
+- The Russian dashboard updates at about 8 Hz. The score strip shows current length, gain, best confirmed length, elapsed game time, simulation ratio, vision rate and sampled cursor latency. Inputs and measured rates have separate left and right columns. **Ввод и экран…** holds calibration, preview, overlays and mouse settings. **Модель…** holds the immediate reset and the default reset between games. Brain highlights use a fixed logarithmic scale from actual firing rates up to 500 Hz.
+- Apple Vision reads native-resolution crops of the lower-left HUD and, when needed, the central menu. Length and rank remain unknown when a labelled value is unavailable. A first reading or a large score change requires corroboration. Elapsed time starts with the first confirmed HUD reading or uses the controller's start time when that is the only available timestamp. The best length is stored locally. Menu graphics and unresolved player poses produce no gameplay observations.
+- Recording is on by default at about 1.3 Hz. Use **Запись JSONL** to opt out or **Подробная** for up to 12 Hz. Both settings persist locally. The status reports observed write frequency, dropped records and write failures. Schema 3 uses `~/Library/Logs/Droslither/telemetry-0.5.jsonl` with one 12 MiB previous file. Earlier logs remain readable at their original paths. Frame, batch and command IDs correlate observations, including separately sampled cursor confirmations. Score readings carry their own timestamp.
+- Luminous cores and body foreground use separate masks. Food cores inhibit body bridging, and body occupancy vetoes skin highlights. Recent foreign occupancy can preserve an uncertain threat through a merged own-body component. An edge-supported red rim can contribute probable occupancy immediately. A comparable second observation confirms the exterior. The full calibrated field remains in use.
+- The motor interface retains DNa12 and DNp01. The 6 Hz DNp01 difference deadband is an engineered filter. Boost requires measured LPLC2 activity of at least 38 Hz, a directional DNp01 response, and an already decoded turn in agreement. The existing boost amplitude hysteresis and 95 ms low-pass are retained, with a 60 ms coordinated dwell. The common level sent to LC10a is capped at 0.14 of the configured stimulus. Left/right stimuli still discard the detailed spatial pattern, and a symmetric scene has no guaranteed turn direction.
+
+`./setup.sh --check --probe` builds an isolated candidate and runs the local probes without installing or launching the canonical application. `--check --response-probe` exercises controlled neural responses and never arms the mouse. Scheduled OCR, score reliability and avoidance effectiveness still require live-game evaluation.
+
+### Controlled checks for 0.5
+
+The full Metal model was used with the mouse disabled. A turn onset is the first sample with absolute normalized steering of at least 0.16. A dash means the output was absent during the 540 ms observation interval. Timings are simulated milliseconds.
+
+| Stimulus | First turn, 0.4.2 → 0.5 | First boost, 0.4.2 → 0.5 |
+| --- | ---: | ---: |
+| Symmetric food, 0.30 / 0.30 | 80 → 80 | 200 → — |
+| Asymmetric food left | 40 → 40 | — → — |
+| Asymmetric food right | 60 → 60 | — → — |
+| Frontal threat, 0.65 / 0.65 | 160 → 160 | 140 → 220 |
+| Right lateral threat, 0.06 / 0.48 | 80 → 180 | 140 → 240 |
+| Strong right approach cue, 0.05 / 0.85 | 60 → 60 | 140 → 480 |
+| Food left and threat right | 40 → 40 | 140 → 100 |
+
+At 100 ms in the right lateral test, normalized steering toward the stimulus fell from +0.24 to +0.10. The later turn away from it crossed the threshold at 180 ms. A strong unilateral approach still produced a turn at 60 ms. The controller can still turn during symmetric food stimulation. The experiments used fixed drives and do not establish improved collision rates.
+
+With both visualizations enabled in matched saved-frame replays, the independent loop measured 0.999×, 29.7 Hz and 35.6 ms median frame-to-first-output age on 0.4.2, and 1.004×, 29.7 Hz and 36.1 ms on 0.5. The 0.5 fixtures checked a narrow provisional arc, a separate red snake touching the edge, dense food and adjacent food, thin and striped bodies, merged occupancy and suppression of non-game graphics. Apple Vision decoded the rendered HUD fixture. Live mouse latency and score accuracy for 0.5 remain to be measured.

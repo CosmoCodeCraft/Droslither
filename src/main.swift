@@ -3,6 +3,22 @@ import ApplicationServices
 import CoreImage
 
 signal(SIGPIPE, SIG_IGN)
+if CommandLine.arguments.contains("--response-probe") {
+    do { try responseProbe(); exit(0) }
+    catch {
+        FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
+}
+if let index = CommandLine.arguments.firstIndex(of: "--hud-probe") {
+    do {
+        try hudProbe(CommandLine.arguments[(index + 1)...])
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
+}
 if let index = CommandLine.arguments.firstIndex(of: "--frame-probe") {
     do {
         try visionFileProbe(CommandLine.arguments[(index + 1)...])
@@ -51,9 +67,27 @@ if CommandLine.arguments.contains("--probe") || CommandLine.arguments.contains("
     do {
         let full = CommandLine.arguments.contains("--probe")
         if full || CommandLine.arguments.contains("--mouse-probe") { try mouseProbe() }
-        if full || CommandLine.arguments.contains("--vision-probe") { try visionProbe() }
+        if full || CommandLine.arguments.contains("--vision-probe") { try visionProbe(); try hudProbe([]) }
         if full || CommandLine.arguments.contains("--telemetry-probe") { try telemetryProbe() }
-        if full { try brainProbe() }
+        if full {
+            try brainProbe()
+            if CommandLine.arguments.contains("--with-response") { try responseProbe() }
+            if CommandLine.arguments.contains("--layout-check") {
+                try MainActor.assumeIsolated {
+                    _ = NSApplication.shared
+                    try Application().verifyControlLayout()
+                }
+            }
+            if let index = CommandLine.arguments.firstIndex(of: "--replay-case") {
+                try MainActor.assumeIsolated { try runtimeProbe(CommandLine.arguments[(index + 1)...]) }
+            }
+            if let index = CommandLine.arguments.firstIndex(of: "--frame-case") {
+                try visionFileProbe(CommandLine.arguments[(index + 1)...])
+            }
+            if let index = CommandLine.arguments.firstIndex(of: "--hud-case") {
+                try hudProbe(CommandLine.arguments[(index + 1)...])
+            }
+        }
         exit(0)
     } catch {
         FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))

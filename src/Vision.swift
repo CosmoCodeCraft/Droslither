@@ -103,7 +103,7 @@ final class Vision: @unchecked Sendable {
 
     var calibrated: Bool { playerColor != nil }
 
-    func analyze(_ image: CVPixelBuffer, time: Double = monotonic()) -> VisionReading? {
+    func analyze(_ image: CVPixelBuffer, time: Double = monotonic(), menu: Bool = false) -> VisionReading? {
         CVPixelBufferLockBaseAddress(image, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
         guard let raw = CVPixelBufferGetBaseAddress(image) else { return nil }
@@ -115,6 +115,13 @@ final class Vision: @unchecked Sendable {
         let (hudRects, hud) = exclusions(for: size)
         let raster = Raster(width: width, height: height, stride: CVPixelBufferGetBytesPerRow(image),
                             bytes: raw.assumingMemoryBound(to: UInt8.self))
+        func withoutGameplay(menu: Bool) -> VisionReading {
+            prior = nil
+            return VisionReading(head: nil, forward: nil, tracked: false, world: .empty, hud: hudRects,
+                scale: 1, foodBySide: .zero, foreignBySide: .zero, boundaryBySide: .zero, loomingBySide: .zero,
+                drive: Drive(), foodSectors: [], obstacleStimuli: [], menu: menu, width: width, height: height)
+        }
+        if menu || raster.hasMenuButtons() { return withoutGameplay(menu: true) }
         let mid = expectedCenter * SIMD2(Float(width), Float(height))
         let side = Float(min(width, height))
         let headRadius = max(side * 0.07, Float(radius) * side)
@@ -283,12 +290,14 @@ final class Vision: @unchecked Sendable {
             }
         }
         let scale = max(3.8, bodyWidth ?? (lastEyeSpacing ?? max(4, side * 0.016)) * 1.45)
+        guard head != nil, direction != nil else { return withoutGameplay(menu: false) }
         let old = prior.flatMap { time > $0.time && time - $0.time < 0.17 && $0.size == size ? $0 : nil }
         let world = raster.world(hud: hud, scale: scale, head: head, direction: direction, eyes: white,
-                                 previousBoundary: old?.world.boundary.candidates ?? [], settings: settings)
+                                 previousBoundary: old?.world.boundary.candidates ?? [],
+                                 previousForeign: old?.world.foreign.sectors ?? [], settings: settings)
         var drive = Drive()
         var food = FoodStimulus()
-        var foreign = ThreatStimulus(), boundary = ThreatStimulus(), uncertain = ThreatStimulus()
+        var foreign = ThreatStimulus(), boundary = ThreatStimulus(), uncertain = ThreatStimulus(), provisional = ThreatStimulus()
         var looming = SIMD2<Float>.zero
         if let head, let direction {
             let motion = old.flatMap { cameraShift(before: $0.world.food, now: world.food, scale: scale) }
@@ -303,9 +312,12 @@ final class Vision: @unchecked Sendable {
                 pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "boundary", confidence: 0.97)
             uncertain = encodeThreat(world.foreign.uncertainSectors, prior: old?.world.foreign.uncertainSectors ?? [],
                 pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "uncertain", confidence: 0.48)
+            provisional = encodeThreat(world.boundary.provisionalSectors, prior: old?.world.boundary.provisionalSectors ?? [],
+                pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "exteriorCandidate", confidence: 0.72)
             let one = SIMD2<Float>(repeating: 1)
-            let proximity = one - (one - foreign.staticInput) * (one - boundary.staticInput) * (one - uncertain.staticInput)
-            looming = one - (one - foreign.dynamicInput) * (one - boundary.dynamicInput) * (one - uncertain.dynamicInput)
+            let boundaryPresence = simd_max(boundary.staticInput, provisional.staticInput)
+            let proximity = one - (one - foreign.staticInput) * (one - boundaryPresence) * (one - uncertain.staticInput)
+            looming = one - (one - foreign.dynamicInput) * (one - simd_max(boundary.dynamicInput, provisional.dynamicInput)) * (one - uncertain.dynamicInput)
             drive.threat = one - (one - proximity * 0.58) * (one - looming * 0.90)
             if let motion, let interval {
                 let lateral = direction.x * motion.y - direction.y * motion.x
@@ -316,12 +328,12 @@ final class Vision: @unchecked Sendable {
         } else {
             prior = nil
         }
-        let centerMarks = white.filter { simd_distance($0.center, mid) < headRadius * 0.8 && $0.area >= 6 }.count
         return VisionReading(head: head, forward: direction, tracked: tracked, world: world, hud: hudRects,
                              scale: scale, foodBySide: food.sides, foreignBySide: foreign.staticInput,
                              boundaryBySide: boundary.staticInput, loomingBySide: looming, drive: drive,
-                             foodSectors: food.sectors, obstacleStimuli: foreign.obstacles + boundary.obstacles + uncertain.obstacles,
-                             menu: head == nil && centerMarks > 9, width: width, height: height)
+                             foodSectors: food.sectors,
+                             obstacleStimuli: foreign.obstacles + boundary.obstacles + uncertain.obstacles + provisional.obstacles,
+                             menu: false, width: width, height: height)
     }
 
     private func exclusions(for size: CGSize) -> ([CGRect], [UInt8]) {
@@ -440,7 +452,7 @@ func visionProbe() throws {
           scene.drive.food.x > scene.drive.food.y, scene.drive.threat.y > scene.drive.threat.x,
           scene.foreignBySide.y > 0, !scene.menu
     else {
-        throw Failure("Vision fixture failed (scale \(scene.scale), food values \(scene.world.food.map(\.relativeValue)), clusters \(scene.world.clusters.count), foreign regions \(scene.world.foreign.count), boundary spans \(scene.world.boundary.contour.count), drive \(scene.drive)).")
+        throw Failure("Vision fixture failed (scale \(scene.scale), food \(scene.world.food.map { [ $0.position.x, $0.position.y, $0.diameter, $0.confidence ] }), clusters \(scene.world.clusters.count), foreign regions \(scene.world.foreign.count), boundary spans \(scene.world.boundary.contour.count), drive \(scene.drive)).")
     }
     let rect = CGRect(x: -640, y: -390, width: width, height: height)
     let target = Target(id: 1, pid: 1, window: rect, crop: rect, displayBounds: rect, display: 1,
@@ -463,6 +475,17 @@ func visionProbe() throws {
     guard let next = vision.analyze(image, time: 1.34), next.head != nil, !next.tracked else {
         throw Failure("Сброс игровой сессии потерял цвет калибровки.")
     }
+    CVPixelBufferLockBaseAddress(image, [])
+    memset(pixels, 0, row * height)
+    for x in 290...350 {
+        paint(x, 173, 6, SIMD3(27, 99, 181))
+        paint(x, 210, 6, SIMD3(68, 171, 115))
+    }
+    CVPixelBufferUnlockBaseAddress(image, [])
+    guard let menu = vision.analyze(image, time: 1.37), menu.menu, menu.world.food.isEmpty,
+          menu.world.foreign.runs.isEmpty, menu.head == nil, menu.drive.food == .zero,
+          menu.drive.threat == .zero else { throw Failure("Game-over form reached the perception or stimulation path.") }
+    try occupancyProbe()
     try sensoryProbe()
     print("Vision OK: scale, tracking expiry, calibration, HUD exclusion, food value and clusters, body occupancy, red boundary, sensory direction, and cursor geometry")
 }

@@ -32,6 +32,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private let delivery = DispatchQueue(label: "local.droslither.capture", qos: .userInteractive)
     private var generation = 0
+    private var hudSource: (SCContentFilter, CGRect)?
     var onError: ((String) -> Void)?
 
     @MainActor
@@ -46,6 +47,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let filter = SCContentFilter(display: display, including: [window])
         let config = SCStreamConfiguration()
         config.sourceRect = target.crop.offsetBy(dx: -target.displayBounds.minX, dy: -target.displayBounds.minY)
+        hudSource = (filter, config.sourceRect)
         // Keep the calibrated aspect ratio and never upscale beyond the display's source pixels.
         let pointScale = CGFloat(filter.pointPixelScale)
         let outputScale = min(pointScale, 800 / target.crop.width, 660 / target.crop.height)
@@ -75,6 +77,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     @MainActor
     func stop() {
         generation += 1
+        hudSource = nil
         let old = lock.withLock {
             let current = stream
             stream = nil
@@ -86,6 +89,28 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func frame() -> CapturedFrame? { lock.withLock { latest } }
     func receivedCount() -> Int { lock.withLock { count } }
+
+    @MainActor
+    func hudImages(center: Bool) async -> (CGImage?, CGImage?) {
+        guard let (filter, source) = hudSource else { return (nil, nil) }
+        let current = generation
+        func image(_ fraction: CGRect) async -> CGImage? {
+            guard current == generation else { return nil }
+            let config = SCStreamConfiguration()
+            config.sourceRect = CGRect(x: source.minX + source.width * fraction.minX,
+                y: source.minY + source.height * fraction.minY,
+                width: source.width * fraction.width, height: source.height * fraction.height)
+            let scale = CGFloat(filter.pointPixelScale)
+            config.width = max(4, Int((config.sourceRect.width * scale).rounded()))
+            config.height = max(4, Int((config.sourceRect.height * scale).rounded()))
+            config.showsCursor = false
+            return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        }
+        let score = await image(HUDRecognition.scoreRegion)
+        let menu = center ? await image(HUDRecognition.menuRegion) : nil
+        guard current == generation else { return (nil, nil) }
+        return (score, menu)
+    }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of outputType: SCStreamOutputType) {
