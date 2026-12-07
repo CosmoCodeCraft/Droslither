@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreImage
 
 signal(SIGPIPE, SIG_IGN)
@@ -42,7 +43,7 @@ if CommandLine.arguments.contains("--mouse-guard") {
     exit(0)
 }
 if CommandLine.arguments.contains("--check-permissions") {
-    print("capture=\(CGPreflightScreenCaptureAccess()) listen=\(CGPreflightListenEventAccess()) post=\(CGPreflightPostEventAccess())")
+    print("screenRecording=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted()) inputMonitoring=\(CGPreflightListenEventAccess()) post=\(CGPreflightPostEventAccess())")
     exit(0)
 }
 if CommandLine.arguments.contains("--probe") || CommandLine.arguments.contains("--mouse-probe") ||

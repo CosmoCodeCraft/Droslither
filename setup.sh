@@ -1,12 +1,52 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-project="$PWD"
+project="$(pwd -P)"
+installed="$project/Droslither.app"
 bridge="${DROSLITHER_BRIDGE_DIR:-$project/src}"
 if [[ ! -f "$bridge/BrainBridge.c" || ! -f "$bridge/BrainBridge.h" ]]; then
   echo "Supply the local FlySim bridge through DROSLITHER_BRIDGE_DIR. See README.md." >&2
   exit 1
 fi
+source "$project/signing.sh"
+deployment="$(deployment_directory)"
+mkdir -p "$deployment"
+build_lock="$deployment/deployment.lock"
+if ! mkdir "$build_lock"; then
+  echo "Another Droslither build is active. See README.md before removing a stale deployment lock." >&2
+  exit 1
+fi
+trap 'rmdir "$build_lock"' EXIT
+registration="$deployment/installed-path"
+if [[ -f "$registration" && "$(cat "$registration")" != "$installed" ]]; then
+  echo "This account already has a canonical Droslither installation. Build from that checkout:" >&2
+  cat "$registration" >&2
+  exit 1
+fi
+identity="$(signing_identity)"
+mkdir -p "$project/.cache"
+staging=""
+cleanup() {
+  local status=$?
+  if [[ -n "$staging" ]]; then
+    if [[ -d "$staging/previous" && ! -e "$installed" ]]; then
+      /bin/mv "$staging/previous" "$installed" || return "$status"
+    fi
+    /bin/rm -rf "$staging"
+  fi
+  /bin/rmdir "$build_lock"
+  return "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ -L "$installed" ]]; then
+  echo "The canonical application path must not be a symlink." >&2
+  exit 1
+fi
+require_idle_installation "$installed"
+staging="$(/usr/bin/mktemp -d "$project/.cache/deployment.XXXXXXXX")"
+candidate="$staging/candidate"
 cache="${DROSLITHER_CACHE:-$project/.cache}"
 mkdir -p "$cache"
 cache="$(cd "$cache" && pwd)"
@@ -57,12 +97,13 @@ for requirement in Path("requirements.txt").read_text().splitlines():
   mv "$cache/flywire.bin.part" "$cache/flywire.bin"
   "$cache/venv/bin/python" src/pack_geometry.py "$cache"
 fi
-app="$project/Droslither.app/Contents"
+app="$candidate/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" "$cache/build"
 cp src/Info.plist "$app/Info.plist"
 cp "$flysim/LICENSE" "$app/Resources/FlySim-LICENSE.txt"
 cp "$cache/flywire.json" "$app/Resources/flywire.json"
 cp -c "$cache/flywire.bin" "$cache/points.bin" "$app/Resources/"
+printf 'Build UTC: %s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" > "$app/Resources/DroslitherBuild.txt"
 clang -x c -std=c11 -O3 -mmacosx-version-min=15.0 -I "$flysim/src" -c "$bridge/BrainBridge.c" -o "$cache/build/flysim.o"
 clang -x objective-c -O3 -mmacosx-version-min=15.0 -fobjc-arc -c "$flysim/src/flysim_metal.m" -o "$cache/build/metal.o"
 swiftc -swift-version 5 -target arm64-apple-macosx15.0 -O -module-cache-path "$cache/build/swift" \
@@ -70,4 +111,36 @@ swiftc -swift-version 5 -target arm64-apple-macosx15.0 -O -module-cache-path "$c
   "$cache/build/flysim.o" "$cache/build/metal.o" \
   -framework Metal -framework ScreenCaptureKit -framework SceneKit -framework Carbon \
   -o "$app/MacOS/Droslither"
-codesign --force --sign - --identifier local.droslither.app "$project/Droslither.app"
+bundle_id=local.droslither.app
+requirement="identifier \"$bundle_id\" and certificate leaf = H\"$identity\""
+/usr/bin/codesign --force --sign "$identity" --timestamp=none --identifier "$bundle_id" \
+  --requirements "=designated => $requirement" "$candidate"
+/usr/bin/codesign --verify --deep --strict --test-requirement "=$requirement" "$candidate"
+new_requirement="$(designated_requirement "$candidate")"
+[[ -n "$new_requirement" ]] || { echo "The signed candidate has no designated requirement." >&2; exit 1; }
+if [[ -e "$installed" ]]; then
+  installed_signature="$(/usr/bin/codesign -dv "$installed" 2>&1)"
+  if ! /usr/bin/grep -qx 'Signature=adhoc' <<< "$installed_signature"; then
+    if [[ "$(designated_requirement "$installed")" != "$new_requirement" ]]; then
+      echo "Refusing to replace an app with a different designated requirement." >&2
+      exit 1
+    fi
+  fi
+  /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$installed" "$staging/rollback.zip"
+  /usr/bin/unzip -tqq "$staging/rollback.zip"
+  require_idle_installation "$installed"
+  /bin/mv "$installed" "$staging/previous"
+fi
+/bin/mv "$candidate" "$installed"
+if ! /usr/bin/codesign --verify --deep --strict --test-requirement "=$requirement" "$installed"; then
+  /bin/mv "$installed" "$staging/failed"
+  exit 1
+fi
+if [[ -f "$staging/rollback.zip" ]]; then
+  /bin/mv -f "$staging/rollback.zip" "$project/.cache/rollback.zip"
+fi
+printf '%s\n' "$identity" > "$project/.cache/signing-identity"
+printf '%s\n' "$installed" > "$build_lock/installed-path"
+/bin/mv -f "$build_lock/installed-path" "$registration"
+printf 'Installed %s\nDesignated requirement: %s\nCDHash: %s\n' \
+  "$installed" "$new_requirement" "$(code_hash "$installed")"
