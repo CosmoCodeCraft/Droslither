@@ -7,7 +7,8 @@ final class Dashboard {
     private let states = ["Игровой экран", "Автоуправление", "Модель", "Запись"]
     private let inputNames = ["LC10a · еда", "LPLC2 · угроза", "T4a · поток"]
     private let neuralNames = ["LC10a", "LPLC2", "T4a", "DNa12", "DNp01"]
-    private let outputNames = ["Поворот · ±1", "Ускорение", "Импульсы / 1 мс", "Ранг", "Итоговая длина"]
+    private let outputNames = ["Поворот · ±1", "Ускорение", "Импульсы / 1 мс"]
+    private let scoreNames = ["Ранг", "Итоговая длина"]
     private var metricValues: [NSTextField] = []
     private var stateValues: [NSTextField] = []
     private var inputs: [[NSTextField]] = []
@@ -65,10 +66,12 @@ final class Dashboard {
     private func table(_ title: String, labels: [String], bilateral: Bool) -> (NSView, [[NSTextField]]) {
         let fields = labels.map { _ in (0..<(bilateral ? 2 : 1)).map { _ in label("—", size: 11, value: true) } }
         let header = [label(title, size: 11)] + (bilateral ? [label("Лево", size: 10), label("Право", size: 10)] : [])
-        let grid = NSGridView(views: [header] + zip(labels, fields).map { [label($0.0, size: 11)] + $0.1 })
+        let empty = (labels.count..<5).map { _ in header.map { _ in label("", size: 11) } }
+        let grid = NSGridView(views: [header] + zip(labels, fields).map { [label($0.0, size: 11)] + $0.1 } + empty)
         grid.rowSpacing = 3
         grid.columnSpacing = 7
         grid.xPlacement = .fill
+        for row in 0..<grid.numberOfRows { grid.row(at: row).height = 14 }
         for i in 1..<grid.numberOfColumns {
             grid.column(at: i).width = bilateral ? 45 : 72
             for row in 1..<grid.numberOfRows {
@@ -82,8 +85,9 @@ final class Dashboard {
         let (a, af) = table("СТИМУЛ · Гц", labels: inputNames, bilateral: true)
         let (b, bf) = table("ИЗМЕРЕНО · Гц", labels: neuralNames, bilateral: true)
         let (c, cf) = table("МОТОРНЫЙ ВЫХОД", labels: outputNames, bilateral: false)
-        inputs = af; activity = bf; outputs = cf
-        let stack = Self.row([a, b, c], equally: true)
+        let (d, df) = table("СЧЁТ", labels: scoreNames, bilateral: false)
+        inputs = af; activity = bf; outputs = cf + df
+        let stack = Self.row([a, b, c, d], equally: true)
         stack.alignment = .top
         return stack
     }
