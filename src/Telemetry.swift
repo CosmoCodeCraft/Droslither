@@ -7,6 +7,9 @@ struct PerceptionSample: Encodable {
     let head: Bool
     let tracked: Bool
     let poseTime: Double
+    let source: String
+    let worldTime: Double?
+    let worldSequence: Int?
     let frameAgeAtVisionMs, visionMs, frameAgeAtPerceptionReadyMs: Double
     let foreignThreat, boundaryThreat: [Float]
     let foodSectors: [Float]

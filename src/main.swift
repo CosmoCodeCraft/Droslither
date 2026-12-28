@@ -67,7 +67,7 @@ if CommandLine.arguments.contains("--probe") || CommandLine.arguments.contains("
     do {
         let full = CommandLine.arguments.contains("--probe")
         if full || CommandLine.arguments.contains("--mouse-probe") { try mouseProbe() }
-        if full || CommandLine.arguments.contains("--vision-probe") { try visionProbe(); try hudProbe([]) }
+        if full || CommandLine.arguments.contains("--vision-probe") { try visionProbe(); try directWorldProbe(); try hudProbe([]) }
         if full || CommandLine.arguments.contains("--telemetry-probe") { try telemetryProbe() }
         if full {
             try brainProbe()

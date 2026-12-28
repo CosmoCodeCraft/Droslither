@@ -18,6 +18,9 @@ struct VisionReading {
     let obstacleStimuli: [ObstacleStimulus]
     let menu: Bool
     let width, height: Int
+    var worldTime: Double? = nil
+    var worldSequence: Int? = nil
+    var inputTime: Double { min(poseTime, worldTime ?? poseTime) }
 
     func cursor(_ angle: Float, target: Target) -> CGPoint? {
         guard let head, let forward else { return nil }
@@ -51,6 +54,7 @@ final class Vision: @unchecked Sendable {
         let size: CGSize
         let head: SIMD2<Float>
         let world: WorldFrame
+        let playerXY: SIMD2<Float>?
     }
 
     private var prior: Observation?
@@ -106,7 +110,7 @@ final class Vision: @unchecked Sendable {
 
     var calibrated: Bool { playerColor != nil }
 
-    func analyze(_ image: CVPixelBuffer, time: Double = monotonic(), menu: Bool = false) -> VisionReading? {
+    func analyze(_ image: CVPixelBuffer, time: Double = monotonic(), menu: Bool = false, direct: TimedWorld? = nil) -> VisionReading? {
         CVPixelBufferLockBaseAddress(image, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
         guard let raw = CVPixelBufferGetBaseAddress(image) else { return nil }
@@ -294,25 +298,42 @@ final class Vision: @unchecked Sendable {
         }
         let scale = max(3.8, bodyWidth ?? (lastEyeSpacing ?? max(4, side * 0.016)) * 1.45)
         guard head != nil, direction != nil else { return withoutGameplay(menu: false) }
-        let old = prior.flatMap { time > $0.time && time - $0.time < 0.17 && $0.size == size ? $0 : nil }
+        let observationTime = direct?.time ?? time
+        let old = prior.flatMap { observationTime > $0.time && observationTime - $0.time < 0.17 && $0.size == size ? $0 : nil }
         if let old, !old.world.foreign.sectors.isEmpty {
             lastBodyEvidence = (old.time, old.world.foreign.sectors)
         }
         if old == nil || time - (lastBodyEvidence?.time ?? 0) > 0.14 { lastBodyEvidence = nil }
-        let world = raster.world(hud: hud, scale: scale, head: head, direction: direction, eyes: white,
-                                 previousBoundary: old?.world.boundary.candidates ?? [],
-                                 previousForeign: lastBodyEvidence?.points ?? [], settings: settings)
+        let world: WorldFrame
+        if let direct {
+            guard let head, let direction, abs(direct.time - time) < 0.080,
+                  let projected = direct.value.project(head: head, forward: direction, scale: scale,
+                        width: width, height: height, setting: settings) else { return withoutGameplay(menu: false) }
+            world = projected
+        } else {
+            world = raster.world(hud: hud, scale: scale, head: head, direction: direction, eyes: white,
+                previousBoundary: old?.world.boundary.candidates ?? [],
+                previousForeign: lastBodyEvidence?.points ?? [], settings: settings)
+        }
         var drive = Drive()
         var food = FoodStimulus()
         var foreign = ThreatStimulus(), boundary = ThreatStimulus(), uncertain = ThreatStimulus(), provisional = ThreatStimulus()
         var looming = SIMD2<Float>.zero
         if let head, let direction {
-            let motion = old.flatMap { cameraShift(before: $0.world.food, now: world.food, scale: scale) }
-            prior = Observation(time: time, size: size, head: head, world: world)
+            let playerXY = direct.map { SIMD2($0.value.pose[0], $0.value.pose[1]) }
+            let motion: SIMD2<Float>?
+            if let direct, let playerXY, let old, let before = old.playerXY {
+                let camera = direct.value.camera
+                let factor = camera[2] * min(Float(width) / camera[3], Float(height) / camera[4])
+                motion = (head - old.head) - (playerXY - before) * factor
+            } else {
+                motion = old.flatMap { cameraShift(before: $0.world.food, now: world.food, scale: scale) }
+            }
+            prior = Observation(time: observationTime, size: size, head: head, world: world, playerXY: playerXY)
             let pose = SensoryPose(head: head, forward: direction, scale: scale, fieldSide: Float(min(width, height)))
             food = encodeFood(world.food, pose: pose, sensitivity: settings.foodSensitivity)
             drive.food = food.input
-            let interval = old.map { Float(time - $0.time) }
+            let interval = old.map { Float(observationTime - $0.time) }
             foreign = encodeThreat(world.foreign.sectors, prior: old?.world.foreign.sectors ?? [],
                 pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "body", confidence: 0.90)
             boundary = encodeThreat(world.boundary.sectors, prior: old?.world.boundary.sectors ?? [],
@@ -340,7 +361,7 @@ final class Vision: @unchecked Sendable {
                              boundaryBySide: boundary.staticInput, loomingBySide: looming, drive: drive,
                              foodSectors: food.sectors,
                              obstacleStimuli: foreign.obstacles + boundary.obstacles + uncertain.obstacles + provisional.obstacles,
-                             menu: false, width: width, height: height)
+                             menu: false, width: width, height: height, worldTime: direct?.time, worldSequence: direct?.value.seq)
     }
 
     private func exclusions(for size: CGSize) -> ([CGRect], [UInt8]) {

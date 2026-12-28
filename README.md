@@ -1,8 +1,25 @@
 # Droslither
 
-This repository contains the independently written macOS application source and build instructions. The local bridge that includes FlySim implementation code is maintained outside this repository. To build from this checkout, obtain or implement the local bridge with permission to use it, place its `BrainBridge.c` and `BrainBridge.h` in `src/` or set `DROSLITHER_BRIDGE_DIR` to their containing directory, then follow the installation instructions below. The bridge imports FlySim's C API and exposes `droslither_reset` and `droslither_spikes_in_last_tick` to Swift. The build fetches FlySim and FlyWire data from their upstream locations. FlySim, © 2026 Epromfoundry, Inc., is distributed separately under its educational license. FlyWire release data is CC BY-NC 4.0. [FlySim license](https://github.com/mikewolak/flysim/blob/fcd871e28956d58b7246bd69a9833a5b9a8a1a43/LICENSE) · [FlyWire guidelines](https://flywire.ai/guidelines)
+This repository contains the independently written macOS application source and build instructions. The local bridge that includes FlySim implementation code is maintained outside this repository. To build from this checkout, obtain or implement the local bridge with permission to use it, place its `BrainBridge.c`, `BrainBridge.h` and `prepare_metal.py` in `src/` or set `DROSLITHER_BRIDGE_DIR` to their containing directory, then follow the installation instructions below. The bridge imports FlySim's C API and exposes `droslither_reset` and `droslither_spikes_in_last_tick` to Swift. The build fetches FlySim and FlyWire data from their upstream locations. FlySim, © 2026 Epromfoundry, Inc., is distributed separately under its educational license. FlyWire release data is CC BY-NC 4.0. [FlySim license](https://github.com/mikewolak/flysim/blob/fcd871e28956d58b7246bd69a9833a5b9a8a1a43/LICENSE) · [FlyWire guidelines](https://flywire.ai/guidelines)
 
 Локальное приложение macOS для эксперимента с FlyWire. Игра работает в отдельном окне Safari. Droslither захватывает отмеченный прямоугольник, стимулирует модель по видимым объектам и преобразует активность нисходящих нейронов в команды мыши.
+
+
+## 0.6.0 — Optional local Safari game data
+
+Screen perception remains the default. For a live experiment, Droslither can read visible food, prey, opponent heads and segment chains, player position and heading, camera scale and map radius from the game tab. Only the geometry needed for perception crosses a session-scoped WebSocket on 127.0.0.1. It does not intercept server traffic or write game state. The optional reader is in [src/SafariWorld.js](src/SafariWorld.js). Review it before running. It requires the expected page globals and a browser that allows a loopback WebSocket from the game origin. No change to Safari security settings is required by the app.
+
+**Подключение вручную**
+
+1. Пройдите «Ввод и экран… → Проверка мыши» и нажмите Ctrl+Option+S по подсказке. Используйте обычное окно Safari. Откалибруйте всю видимую игровую область и отметьте голову как обычно.
+2. В Droslither нажмите «Ввод и экран… → Код Safari». Это приостановит управление и скопирует локальный код подключения. Содержимое буфера обмена заменится. Не отправляйте код другим людям.
+3. Откройте консоль разработчика вкладки с игрой в отдельном окне (⌥⌘C). Вставьте код и нажмите Enter. Если инспектор изменил размеры поля, верните окно к исходной геометрии либо откалибруйте заново и повторите подключение.
+4. Начните партию вручную. Проверьте надпись «Safari · Подключено» и совпадение меток в предпросмотре. Только после этого верните фокус игре и нажмите Ctrl+Option+R. Аварийная остановка — Ctrl+Option+S.
+5. После перезагрузки страницы нажмите «Код Safari» ещё раз и вставьте новый код. Чтобы отключиться, выберите «Только экран». Если браузер блокирует подключение, используйте экранный режим без отключения защиты.
+
+The listener checks the browser origin and a random session subprotocol. One outstanding poll, bounded messages and a monotonic request timestamp constrain stale input. Missing data, frozen coordinates or disconnection suspend control. The independently captured head, pose agreement, game state, calibration, active-window gate and mouse watchdog remain required. No automatic switch to another source occurs. JSONL records the source, sequence and local poll time without storing the pairing token or raw world arrays.
+
+The reader uses the supplied game-client schema. Camera scale is fitted to a near-full-field calibration and anchored at the verified player head. Opponent radius is estimated from player width. The circular boundary assumes center (grd, grd) and radius grd. The world feed supplies the same bilateral neural encoder. Script fixtures and local socket checks do not verify the live game client. The site may change its globals or block the connection.
 
 ## 0.4 changes
 

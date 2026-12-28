@@ -36,6 +36,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let recordingStatus = NSTextField(labelWithString: "")
     private let settingsPanel = NSPopover()
     private let modelPanel = NSPopover()
+    private let sourceStatus = NSTextField(labelWithString: "Источник · экран")
+    private var feed: SafariFeed?
+    private var armedPlayer: Int?
     private let settingsDefaults = UserDefaults.standard
     private let ocrQueue = DispatchQueue(label: "local.droslither.hud", qos: .utility)
     private var score = ScoreTracker()
@@ -360,7 +363,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel(settingsPanel, [safari, Dashboard.row([button("Обновить", #selector(refreshWindows)),
             button("Калибровать", #selector(calibrate))]),
             Dashboard.row([button("Разрешения macOS", #selector(permission)), button("Проверка мыши", #selector(testMouse))]),
-            Dashboard.row([previewToggle, overlaysToggle]), boostToggle], width: 330)
+            Dashboard.row([previewToggle, overlaysToggle]), boostToggle,
+            sourceStatus, Dashboard.row([button("Код Safari", #selector(pairSafari)),
+                                         button("Только экран", #selector(useScreen))])], width: 330)
         func note(_ value: String) -> NSTextField {
             let text = NSTextField(wrappingLabelWithString: value)
             text.preferredMaxLayoutWidth = 297
@@ -413,6 +418,48 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func openInputSettings(_ sender: NSButton) {
         settingsPanel.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    private func disconnectFeed() {
+        feed?.stop()
+        feed = nil
+        armedPlayer = nil
+        sourceStatus.stringValue = "Источник · экран"
+        window.title = "Droslither"
+        if let vision { visionQueue.async { vision.reset() } }
+    }
+
+    @objc private func useScreen() {
+        guard feed != nil else { return }
+        halt(.paused, "Выбран экран. Для управления подтвердите запуск.")
+        disconnectFeed()
+    }
+
+    @objc private func pairSafari() {
+        guard target != nil, calibrated, testingPanel == nil, !checkingDisplay else {
+            help.stringValue = "Сначала откалибруйте поле Safari и отметьте голову змеи."
+            return
+        }
+        halt(.paused, "Подготовка подключения Safari…")
+        disconnectFeed()
+        let channel = SafariFeed()
+        feed = channel
+        window.title = "Droslither · Safari"
+        do {
+            try channel.start { [weak self, weak channel] script in
+                guard let self, let channel, self.feed === channel else { return }
+                guard let script else {
+                    self.halt(.failure, "Не удалось подключить Safari. Выберите «Только экран».")
+                    return
+                }
+                let board = NSPasteboard.general
+                board.prepareForNewContents(with: .currentHostOnly)
+                board.setString(script, forType: .string)
+                self.help.stringValue = "Код скопирован. Вставьте его в консоль вкладки игры в Safari и нажмите Enter."
+            }
+        } catch {
+            halt(.failure, "Локальный порт недоступен. Выберите «Только экран».")
+        }
     }
 
     @objc private func openModelSettings(_ sender: NSButton) {
@@ -593,6 +640,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func clearCalibration(_ message: String) {
+        disconnectFeed()
         halt(.ready, message)
         capture.stop()
         score.clear()
@@ -768,6 +816,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func refreshDashboard(at now: Double) {
+        if let feed {
+            let state = feed.read()
+            sourceStatus.stringValue = "Safari · " + state.status
+            let status = state.world == nil ? state.status : (tracking ? "Подключено" : "Проверьте поле и голову")
+            let title = "Droslither · Safari · " + status
+            if window.title != title { window.title = title }
+        }
         let score = scoreSnapshot(at: now)
         let runtime = meter.rates
         let latency = latestMouseConfirmation.flatMap { now - $0.confirmedAt < 1.5 ? $0.frameToCursorConfirmationMs : nil }
@@ -879,6 +934,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             logger.notice("Play request blocked: calibration incomplete")
             return
         }
+        if let feed, feed.read().world == nil {
+            help.stringValue = "Нет свежих данных Safari. Подключите вкладку или выберите «Только экран»."
+            return
+        }
         if newParty {
             startedParty = nil
             sessionID = UUID()
@@ -889,6 +948,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         allowRestart = false
         validFrames = 0
+        armedPlayer = feed?.read().world?.value.player
         manuallyInterrupted = false
         startAt = monotonic() + 4.0
         stateID = UUID()
@@ -900,6 +960,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         checkingDisplay = false
         latestObserved = nil
         armed = false
+        armedPlayer = nil
         token = nil
         previousAim = nil
         previousAimTime = nil
@@ -922,6 +983,17 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             refreshDashboard(at: now)
         }
         logTelemetry(at: now)
+        let channel = feed?.read()
+        if let channel, mode == .running || mode == .countdown {
+            guard let snapshot = channel.world else {
+                halt(channel.dead ? .ended : .paused, "Safari · " + channel.status + ". Подтвердите запуск вручную.")
+                return
+            }
+            if let armedPlayer, armedPlayer != snapshot.value.player {
+                halt(.ended, "В Safari сменилась партия. Подтвердите запуск.")
+                return
+            }
+        }
         if mode == .countdown {
             let remaining = Int(ceil(startAt - now))
             if remaining > 0 {
@@ -939,6 +1011,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return
                 }
                 let key = UUID()
+                armedPlayer = channel?.world?.value.player
                 token = key
                 armed = false
                 recentMotor.removeAll(keepingCapacity: true)
@@ -969,6 +1042,15 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 halt(.paused, "Потерян кадр или голова змеи. Проверьте предпросмотр."); return
             }
         }
+        if let channel, channel.world == nil {
+            if preview.image != nil { preview.needsDisplay = true }
+            tracking = false
+            validFrames = 0
+            latestObserved = nil
+            preview.reading = nil
+            preview.image = nil
+            return
+        }
         guard !busy, target != nil, brain != nil, let vision, let frame = capture.frame(),
               frame.time != lastSample, now - frame.time < 0.16,
               mode == .running || mode == .countdown || mode == .paused || showDiagnostic else { return }
@@ -984,7 +1066,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         visionQueue.async { [weak self] in
             let start = monotonic()
             let span = runtimeSignposts.beginInterval("Vision")
-            let result = vision.analyze(frame.pixels, time: frame.time, menu: knownMenu)
+            let result = vision.analyze(frame.pixels, time: frame.time, menu: knownMenu, direct: channel?.world)
             runtimeSignposts.endInterval("Vision", span)
             let ready = monotonic()
             DispatchQueue.main.async { [weak self] in
@@ -1058,7 +1140,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let valuable = world.food.filter(\.valuable).count
         latestPerception = PerceptionSample(frameID: frame.id, frameTime: frame.time, food: world.food.count, valuableFood: valuable,
             clusters: world.clusters.count, foreignBodies: world.foreign.count, boundarySpans: world.boundary.contour.count,
-            head: scene.head != nil, tracked: scene.tracked, poseTime: scene.poseTime, frameAgeAtVisionMs: (visionStart - frame.time) * 1000,
+            head: scene.head != nil, tracked: scene.tracked, poseTime: scene.poseTime,
+            source: scene.worldTime == nil ? "screen" : "safari", worldTime: scene.worldTime, worldSequence: scene.worldSequence,
+            frameAgeAtVisionMs: (visionStart - frame.time) * 1000,
             visionMs: (visionReady - visionStart) * 1000, frameAgeAtPerceptionReadyMs: (visionReady - frame.time) * 1000,
             foreignThreat: [scene.foreignBySide.x, scene.foreignBySide.y],
             boundaryThreat: [scene.boundaryBySide.x, scene.boundaryBySide.y], foodSectors: scene.foodSectors,
@@ -1077,7 +1161,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let frame = observation.frame, scene = observation.scene, reading = output.reading
         let now = monotonic()
         let latencyMs = (now - frame.time) * 1000
-        guard latencyMs < 135, now - scene.poseTime < 0.135, latestObserved?.scene.head != nil else { return }
+        if let feed {
+            guard let snapshot = feed.read().world, snapshot.value.player == armedPlayer,
+                  scene.worldTime != nil else { return }
+        }
+        guard latencyMs < 135, now - scene.inputTime < 0.135, latestObserved?.scene.head != nil else { return }
         let neural = NeuralSample(output)
         latestNeural = neural
         var diagnostic = DiagnosticLink(perception: perceptionHistory.last(where: { $0.frameID == frame.id }), neural: neural)
@@ -1096,7 +1184,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let boost = reading.boost && boostToggle.state == .on
                 let dispatchTime = monotonic()
                 if mouse.send(MousePacket(kind: "command", token: token, point: aim, boost: boost,
-                                          time: min(frame.time, scene.poseTime), commandID: commandID)) {
+                                          time: min(frame.time, scene.inputTime), commandID: commandID)) {
                     recentMotor.append(MotorSample(commandID: commandID, frameID: frame.id, batchID: output.totalBatches, frameTime: frame.time,
                         dispatchTime: dispatchTime, frameToDispatchMs: (dispatchTime - frame.time) * 1000,
                         x: aim.x, y: aim.y, boost: boost))
@@ -1228,6 +1316,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         terminating = true
+        feed?.stop()
         timer?.invalidate()
         mouse?.close()
         capture.stop()

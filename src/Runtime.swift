@@ -126,7 +126,7 @@ final class NeuralRunner: @unchecked Sendable {
         let now = monotonic()
         guard let observation = snapshot.observation, observation.generation == generation,
               observation.scene.head != nil, observation.scene.forward != nil,
-              now - observation.scene.poseTime < SimulationClock.stimulusLifetime,
+              now - observation.scene.inputTime < SimulationClock.stimulusLifetime,
               now - observation.frame.time < SimulationClock.stimulusLifetime else {
             clock.reset()
             if stimulated { brain.pause(); stimulated = false }

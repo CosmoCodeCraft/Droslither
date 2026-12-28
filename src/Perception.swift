@@ -519,7 +519,7 @@ extension Raster {
     }
 }
 
-private func foodClusters(_ food: [FoodParticle], scale: Float) -> [FoodCluster] {
+func foodClusters(_ food: [FoodParticle], scale: Float) -> [FoodCluster] {
     guard food.count > 2 else { return [] }
     // Group each detection once. A cluster is a diagnostic summary of its particles.
     let cell = max(5, scale * 1.28)
