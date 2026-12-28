@@ -275,6 +275,11 @@ final class MouseGuard {
                 stop("Ручное управление мышью.")
                 return
             }
+            // WindowServer/AX queries can consume the rest of the freshness budget.
+            let checked = monotonic()
+            guard gate.allows(input, at: checked), !gate.expired(at: checked) else {
+                stop("Команда устарела во время проверки окна."); return
+            }
             // Warping updates the system pointer. Publish a separate, tagged event
             // because the warp alone does not send a mouse-move event to the game.
             guard CGWarpMouseCursorPosition(point) == .success,
@@ -282,14 +287,16 @@ final class MouseGuard {
                 stop("macOS не приняла перемещение курсора.")
                 return
             }
-            gate.last = now
+            gate.last = checked
             lastCommandPoint = point
             lastCommandID = input.commandID
             lastPostedAt = monotonic()
             commands += 1
             if heldAt != nil { heldAt = point }
             if input.boost && heldAt == nil {
-                guard post(.leftMouseDown, point) else { stop("Не удалось нажать кнопку мыши."); return }
+                guard target.active(at: point), gate.allows(input, at: monotonic()),
+                      !gate.expired(at: monotonic()), !CGEventSource.buttonState(.hidSystemState, button: .left),
+                      post(.leftMouseDown, point) else { stop("Не удалось нажать кнопку мыши."); return }
                 heldAt = point
                 if test { notice("test-down", point: point) }
             } else if !input.boost { release() }

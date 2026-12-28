@@ -5,6 +5,8 @@ struct PerceptionSample: Encodable {
     let frameTime: Double
     let food, valuableFood, clusters, foreignBodies, boundarySpans: Int
     let head: Bool
+    let tracked: Bool
+    let poseTime: Double
     let frameAgeAtVisionMs, visionMs, frameAgeAtPerceptionReadyMs: Double
     let foreignThreat, boundaryThreat: [Float]
     let foodSectors: [Float]
@@ -19,7 +21,7 @@ struct NeuralSample: Encodable {
     // This is the full population's count in the last tick of the batch.
     let spikesInLastTick: UInt32
     let spikeIntervalSimMs = 1
-    let sensoryInputHz, sensoryOutputHz: [[Float]]
+    let requestedInputHz, sensoryInputHz, sensoryOutputHz: [[Float]]
     let steeringOutputHz, escapeOutputHz: [Float]
     let steering: Float
     let boostRequested: Bool
@@ -37,6 +39,7 @@ struct NeuralSample: Encodable {
         metalMs = reading.metalMilliseconds
         batchSimMs = reading.simulatedMilliseconds
         spikesInLastTick = reading.spikes
+        requestedInputHz = reading.requestedRates.map { [$0.x, $0.y] }
         sensoryInputHz = reading.appliedRates.map { [$0.x, $0.y] }
         sensoryOutputHz = reading.sensoryRates.map { [$0.x, $0.y] }
         steeringOutputHz = [reading.turnRate.x, reading.turnRate.y]

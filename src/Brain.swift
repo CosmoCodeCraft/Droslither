@@ -41,6 +41,7 @@ struct Drive {
 struct BrainReading {
     let turnRate, escapeRate: SIMD2<Float>
     let sensoryRates: [SIMD2<Float>]
+    let requestedRates: [SIMD2<Float>]
     let appliedRates: [SIMD2<Float>]
     let angle: Float
     let boost: Bool
@@ -61,16 +62,18 @@ struct PointCloud {
     let rows: [UInt32]
     let positions: [SIMD3<Float>]
 
-    init(_ url: URL, neurons: Int, expected: Int) throws {
+    init(_ url: URL, neurons: Int, expected: Int, include: Set<UInt32>) throws {
         let data = try Data(contentsOf: url)
         guard expected > 0, data.count == expected * 16 else { throw Failure("Повреждены координаты FlyWire.") }
         var rows = [UInt32]()
         var positions = [SIMD3<Float>]()
         data.withUnsafeBytes { source in
             // Sample the rendering only. The simulator keeps every packed row.
-            for index in stride(from: 0, to: expected, by: 5) {
+            for index in 0..<expected {
                 let offset = index * 16
-                rows.append(source.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                let row = source.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+                guard index % 5 == 0 || include.contains(row) else { continue }
+                rows.append(row)
                 positions.append(SIMD3(source.loadUnaligned(fromByteOffset: offset + 4, as: Float.self),
                                        source.loadUnaligned(fromByteOffset: offset + 8, as: Float.self),
                                        source.loadUnaligned(fromByteOffset: offset + 12, as: Float.self)))
@@ -82,15 +85,18 @@ struct PointCloud {
     }
 }
 
-// Mutable simulation state is confined to Application.processing (or the standalone probe).
+// Mutable simulation state is confined to Application.modelQueue (or the standalone probe).
 final class Brain: @unchecked Sendable {
     let metadata: BrainMetadata
-    let cloud: PointCloud
+    private(set) var cloud: PointCloud!
     let settings: Settings
     private let modelURL: URL
     private var sim: OpaquePointer?
     private var inputs = [[FlySet]]()
     private var outputs = [[FlySet]]()
+    // A positive FlySim clamp replaces intrinsic firing, even at 0.001 Hz.
+    // Use a release band for weak drives. No steering decision is made here.
+    private var applied = [SIMD2<Float>](repeating: .zero, count: 3)
     private var turn: Float = 0
     private var boost = false
     private var boostLoad: Float = 0
@@ -104,17 +110,21 @@ final class Brain: @unchecked Sendable {
         metadata = try JSONDecoder().decode(BrainMetadata.self, from:
             Data(contentsOf: resources.appendingPathComponent("flywire.json")))
         guard metadata.release == "FlyWire FAFB v783", metadata.neurons == 139_255,
-              metadata.edges >= 16_000_000 else { throw Failure("Требуется полный пакет FlyWire FAFB v783.") }
+              metadata.edges == 19_773_733 else { throw Failure("Требуется полный пакет FlyWire FAFB v783.") }
         modelURL = resources.appendingPathComponent("flywire.bin")
-        cloud = try PointCloud(resources.appendingPathComponent("points.bin"),
-                               neurons: metadata.neurons, expected: metadata.mapped_points)
         try open()
+        let motorRows = Set(outputs.flatMap { $0 }.flatMap { group in
+            (0..<flysim_set_size(sim, group)).map { droslither_row(sim, group, $0) }
+        })
+        cloud = try PointCloud(resources.appendingPathComponent("points.bin"),
+                               neurons: metadata.neurons, expected: metadata.mapped_points, include: motorRows)
     }
 
     deinit { if let sim { flysim_close(sim) } }
 
     func reset() {
         if let sim { droslither_reset(sim) }
+        applied = Array(repeating: .zero, count: 3)
         previousTick = nil
         turn = 0
         boost = false
@@ -127,20 +137,37 @@ final class Brain: @unchecked Sendable {
         sim = model
         guard flysim_neuron_count(model) == metadata.neurons, flysim_edge_count(model) == metadata.edges
         else { throw Failure("Параметры модели расходятся с паспортом FlyWire.") }
+        guard flysim_set_backend(model, FLYSIM_GPU) == FLYSIM_GPU else {
+            throw Failure("Metal недоступен. Управление отключено.")
+        }
+        // Only an initialized Metal context receives the event-driven flag.
         flysim_set_eventdriven(model, 1)
-        _ = flysim_set_backend(model, FLYSIM_GPU)
         let types = [settings.foodType, settings.threatType, settings.flowType, settings.turnType, settings.escapeType]
+        guard types.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              [settings.foodHz, settings.threatHz, settings.flowHz].allSatisfy({ (0...250).contains($0) }) else {
+            throw Failure("Проверьте группы и частоты стимуляции.")
+        }
+        var used = Set<UInt32>()
         for (index, type) in types.enumerated() {
             let sets = [0, 1].map { flysim_set_by_celltype_prefix(model, type, Int32($0)) }
             let sizes = sets.map { flysim_set_size(model, $0) }
             guard sizes.allSatisfy({ $0 > 0 }) else { throw Failure("Группа \(type) отсутствует на одной из сторон: \(sizes).") }
+            for (group, count) in zip(sets, sizes) {
+                for i in 0..<count {
+                    let row = droslither_row(model, group, i)
+                    guard row < metadata.neurons, used.insert(row).inserted else {
+                        throw Failure("Пересекающиеся группы нейронов в config.json.")
+                    }
+                }
+            }
             counts[type] = sizes
             if index < 3 { inputs.append(sets) } else { outputs.append(sets) }
         }
     }
 
     func pause() {
-        if let sim { flysim_release_all(sim) }
+        if let sim { droslither_release(sim) }
+        applied = Array(repeating: .zero, count: 3)
         previousTick = nil
         turn = 0
         boost = false
@@ -157,16 +184,23 @@ final class Brain: @unchecked Sendable {
         let elapsed = previousTick.map { start - $0 } ?? 1.0 / 30
         previousTick = start
         let ticks = fixedSteps ?? Int32(min(42, max(1, Int(elapsed * 1000))))
-        let values = [drive.food * settings.foodHz, drive.threat * settings.threatHz, drive.flow * settings.flowHz]
-        for (sets, hz) in zip(inputs, values) {
-            for side in 0..<2 { flysim_clamp(sim, sets[side], max(0, hz[side])) }
+        let requested = [drive.food * settings.foodHz, drive.threat * settings.threatHz, drive.flow * settings.flowHz]
+        for group in inputs.indices {
+            for side in 0..<2 {
+                let hz = requested[group][side]
+                // Keep the tested 6.25 Hz contralateral looming response.
+                let onset: Float = group == 1 ? 6 : 8
+                let threshold: Float = applied[group][side] > 0 ? onset * 0.75 : onset
+                applied[group][side] = hz >= threshold ? hz : 0
+                flysim_clamp(sim, inputs[group][side], applied[group][side])
+            }
         }
         let metalStart = monotonic()
         let span = runtimeSignposts.beginInterval("FlySim batch")
         flysim_run(sim, 0.001, ticks)
         runtimeSignposts.endInterval("FlySim batch", span)
         let metalMilliseconds = (monotonic() - metalStart) * 1000
-        guard let rates = flysim_rate_buffer(sim, nil) else { return nil }
+        guard droslither_batch_ok(sim) != 0, let rates = flysim_rate_buffer(sim, nil) else { return nil }
         func read(_ sets: [FlySet]) -> SIMD2<Float> {
             SIMD2(flysim_set_rate(sim, sets[0]), flysim_set_rate(sim, sets[1]))
         }
@@ -198,7 +232,7 @@ final class Brain: @unchecked Sendable {
         boost = coordinated && (boost ? boostLoad >= settings.boostOffHz : boostDwell >= 0.06)
         let glow = render ? cloud.rows.map { rates[Int($0)] } : []
         let compute = ProcessInfo.processInfo.systemUptime - start
-        return BrainReading(turnRate: steering, escapeRate: escape, sensoryRates: sensory, appliedRates: values,
+        return BrainReading(turnRate: steering, escapeRate: escape, sensoryRates: sensory, requestedRates: requested, appliedRates: applied,
                             angle: turn, boost: boost, spikes: droslither_spikes_in_last_tick(sim),
                             simulatedMilliseconds: Int(ticks), computeMilliseconds: compute * 1000,
                             metalMilliseconds: metalMilliseconds,

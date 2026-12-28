@@ -8,6 +8,7 @@ struct VisionReading {
     let head: SIMD2<Float>?
     let forward: SIMD2<Float>?
     let tracked: Bool
+    let poseTime: Double
     let world: WorldFrame
     let hud: [CGRect]
     let scale: Float
@@ -53,6 +54,7 @@ final class Vision: @unchecked Sendable {
     }
 
     private var prior: Observation?
+    private var lastBodyEvidence: (time: Double, points: [SIMD2<Float>])?
     private var lastSize: CGSize?
     private var hudCache: (CGSize, [CGRect], [UInt8])?
     private var playerColor: SIMD3<Int32>?
@@ -66,6 +68,7 @@ final class Vision: @unchecked Sendable {
     }
 
     func reset(keepCalibration: Bool = true) {
+        lastBodyEvidence = nil
         previousHead = nil
         previousDirection = nil
         lastEyeTime = nil
@@ -117,11 +120,11 @@ final class Vision: @unchecked Sendable {
                             bytes: raw.assumingMemoryBound(to: UInt8.self))
         func withoutGameplay(menu: Bool) -> VisionReading {
             prior = nil
-            return VisionReading(head: nil, forward: nil, tracked: false, world: .empty, hud: hudRects,
+            return VisionReading(head: nil, forward: nil, tracked: false, poseTime: time, world: .empty, hud: hudRects,
                 scale: 1, foodBySide: .zero, foreignBySide: .zero, boundaryBySide: .zero, loomingBySide: .zero,
                 drive: Drive(), foodSectors: [], obstacleStimuli: [], menu: menu, width: width, height: height)
         }
-        if menu || raster.hasMenuButtons() { return withoutGameplay(menu: true) }
+        if menu || raster.hasMenuButtons() { reset(); return withoutGameplay(menu: true) }
         let mid = expectedCenter * SIMD2(Float(width), Float(height))
         let side = Float(min(width, height))
         let headRadius = max(side * 0.07, Float(radius) * side)
@@ -292,9 +295,13 @@ final class Vision: @unchecked Sendable {
         let scale = max(3.8, bodyWidth ?? (lastEyeSpacing ?? max(4, side * 0.016)) * 1.45)
         guard head != nil, direction != nil else { return withoutGameplay(menu: false) }
         let old = prior.flatMap { time > $0.time && time - $0.time < 0.17 && $0.size == size ? $0 : nil }
+        if let old, !old.world.foreign.sectors.isEmpty {
+            lastBodyEvidence = (old.time, old.world.foreign.sectors)
+        }
+        if old == nil || time - (lastBodyEvidence?.time ?? 0) > 0.14 { lastBodyEvidence = nil }
         let world = raster.world(hud: hud, scale: scale, head: head, direction: direction, eyes: white,
                                  previousBoundary: old?.world.boundary.candidates ?? [],
-                                 previousForeign: old?.world.foreign.sectors ?? [], settings: settings)
+                                 previousForeign: lastBodyEvidence?.points ?? [], settings: settings)
         var drive = Drive()
         var food = FoodStimulus()
         var foreign = ThreatStimulus(), boundary = ThreatStimulus(), uncertain = ThreatStimulus(), provisional = ThreatStimulus()
@@ -328,7 +335,7 @@ final class Vision: @unchecked Sendable {
         } else {
             prior = nil
         }
-        return VisionReading(head: head, forward: direction, tracked: tracked, world: world, hud: hudRects,
+        return VisionReading(head: head, forward: direction, tracked: tracked, poseTime: lastEyeTime ?? time, world: world, hud: hudRects,
                              scale: scale, foodBySide: food.sides, foreignBySide: foreign.staticInput,
                              boundaryBySide: boundary.staticInput, loomingBySide: looming, drive: drive,
                              foodSectors: food.sectors,

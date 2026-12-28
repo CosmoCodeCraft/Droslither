@@ -12,7 +12,7 @@ elif [[ $# != 0 ]]; then
   exit 2
 fi
 bridge="${DROSLITHER_BRIDGE_DIR:-$project/src}"
-if [[ ! -f "$bridge/BrainBridge.c" || ! -f "$bridge/BrainBridge.h" ]]; then
+if [[ ! -f "$bridge/BrainBridge.c" || ! -f "$bridge/BrainBridge.h" || ! -f "$bridge/prepare_metal.py" ]]; then
   echo "Supply the local FlySim bridge through DROSLITHER_BRIDGE_DIR. See README.md." >&2
   exit 1
 fi
@@ -106,6 +106,12 @@ for requirement in Path("requirements.txt").read_text().splitlines():
   mv "$cache/flywire.bin.part" "$cache/flywire.bin"
   "$cache/venv/bin/python" src/pack_geometry.py "$cache"
 fi
+# Pin the local packed artifacts, including the exact edge ordering of this cache.
+if [[ -f "$cache/model.sha256" ]]; then
+  (cd "$cache" && shasum -a 256 -c model.sha256)
+else
+  (cd "$cache" && shasum -a 256 flywire.bin points.bin flywire.json > model.sha256.part && mv model.sha256.part model.sha256)
+fi
 app="$candidate/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" "$cache/build"
 mkdir -p "$staging/build"
@@ -115,7 +121,8 @@ cp "$cache/flywire.json" "$app/Resources/flywire.json"
 cp -c "$cache/flywire.bin" "$cache/points.bin" "$app/Resources/"
 printf 'Build UTC: %s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" > "$app/Resources/DroslitherBuild.txt"
 clang -x c -std=c11 -O3 -mmacosx-version-min=15.0 -I "$flysim/src" -c "$bridge/BrainBridge.c" -o "$staging/build/flysim.o"
-clang -x objective-c -O3 -mmacosx-version-min=15.0 -fobjc-arc -c "$flysim/src/flysim_metal.m" -o "$staging/build/metal.o"
+python3 "$bridge/prepare_metal.py" "$flysim/src/flysim_metal.m" "$staging/build/metal.m"
+clang -x objective-c -O3 -mmacosx-version-min=15.0 -fobjc-arc -I "$flysim/src" -c "$staging/build/metal.m" -o "$staging/build/metal.o"
 swiftc -swift-version 5 -target arm64-apple-macosx15.0 -O -module-cache-path "$cache/build/swift" \
   -Xcc -I -Xcc "$flysim/src" -import-objc-header "$bridge/BrainBridge.h" src/*.swift \
   "$staging/build/flysim.o" "$staging/build/metal.o" \

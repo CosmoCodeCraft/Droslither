@@ -248,8 +248,8 @@ extension Raster {
 
         let (redObjects, redLabels) = components(red)
         let exteriorCandidates = redObjects.filter { boundaryLabel($0, labels: redLabels) }
-        // A first observation remains foreground. Only matching exterior
-        // geometry on a second frame can remove it from normal body perception.
+        // A first observation contributes as a provisional obstacle. Matching exterior
+        // geometry on a second frame promotes it without a duplicate body stimulus.
         let boundaryIDs = Set(exteriorCandidates.filter { candidate in
             previousBoundary.contains {
                 let overlap = $0.intersection(candidate.bounds)
@@ -265,7 +265,7 @@ extension Raster {
             let known = Set(exteriorCandidates.map(\.id))
             for i in redLabels.indices {
                 let label = redLabels[i]
-                if known.contains(label) { luminous[i] = 0 }
+                if known.contains(label) { luminous[i] = 0; solids[i] = 0 }
                 if boundaryIDs.contains(label) { exterior[i] = 1; solids[i] = 0 }
             }
             for y in 1..<(height - 1) {
@@ -290,7 +290,7 @@ extension Raster {
         let protected = foundFood.protectedPixels
         for i in solids.indices where protected[i] != 0 { solids[i] = 0 }
         // Rejoin dark stripes only when both facing ends have body-width cross-sections.
-        // Search along three directions and keep the original narrow pellet components.
+        // Search along four directions and keep the original narrow pellet components.
         let imageSide = Float(min(width, height))
         let gap = max(3, min(10, Int(imageSide * 0.027)))
         let crossSection = max(2, min(4, Int(imageSide * 0.009)))
@@ -426,9 +426,7 @@ extension Raster {
             for span in spans {
                 let closeX = min(span.x + span.length - 1, max(span.x, Int(head.x.rounded())))
                 let end = span.x + span.length - 1
-                var samples = Array(Swift.stride(from: span.x, through: end, by: step))
-                samples.append(closeX); samples.append(end)
-                for x in samples {
+                func sample(_ x: Int) {
                     let p = SIMD2(Float(x), Float(span.y))
                     let delta = p - head
                     let distance = simd_length_squared(delta)
@@ -440,6 +438,9 @@ extension Raster {
                         nearest[bin] = p
                     }
                 }
+                for x in Swift.stride(from: span.x, through: end, by: step) { sample(x) }
+                sample(closeX)
+                sample(end)
             }
             let closest = distances.indices.min(by: { distances[$0] < distances[$1] }).flatMap { nearest[$0] }
             return (nearest.compactMap { $0 }, closest)
@@ -497,7 +498,7 @@ extension Raster {
             if uncertainIDs.contains(labels[index]) { return true }
             guard owner != 0, labels[index] == owner, !mergedHeads.isEmpty, let head else { return false }
             let point = self.point(index)
-            return simd_distance_squared(point, head) > scale * scale * 2.25 &&
+            return simd_distance_squared(point, head) > scale * scale * 0.81 &&
                 mergedHeads.contains { simd_distance_squared($0, point) < scale * scale * 5 }
         }
         let outside = boundaryIDs.isEmpty ? [] : runs(2) { exterior[$0] == 1 }

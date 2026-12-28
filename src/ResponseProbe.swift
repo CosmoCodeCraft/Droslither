@@ -4,6 +4,28 @@ import Foundation
 // The probe owns its model and never opens a capture stream or mouse helper.
 func responseProbe() throws {
     let brain = try Brain(Bundle.main.resourceURL!, settings: Settings.load())
+    // Exercise release across both a zero-drive batch and a paused clock.
+    let pulse = Drive(food: SIMD2(90 / brain.settings.foodHz, 0))
+    for pause in [false, true] {
+        brain.reset()
+        _ = brain.step(pulse, render: false, fixedSteps: 10)
+        if pause { brain.pause() } else { _ = brain.step(Drive(), render: false, fixedSteps: 5) }
+        guard let r = brain.step(pulse, render: false, fixedSteps: 2), r.sensoryRates[0].x == 0 else {
+            throw Failure("Residual Metal stimulus phase.")
+        }
+    }
+    var reference: [Float] = []
+    for weak: Float in [0, 0.001, 5] {
+        brain.reset()
+        let drive = Drive(food: SIMD2(repeating: weak / brain.settings.foodHz),
+            threat: SIMD2(weak, 60) / brain.settings.threatHz, flow: SIMD2(repeating: weak / brain.settings.flowHz))
+        let trace = (0..<20).compactMap { _ in brain.step(drive, render: false, fixedSteps: 20)?.angle }
+        if weak == 0 { reference = trace }
+        guard trace.count == 20, trace == reference, trace.last! < -0.16 else {
+            throw Failure("Weak background suppressed the right threat response.")
+        }
+    }
+    print("Metal phase and mixed stimulus OK, yaw at 400 ms", reference.last!)
     let scenarios: [(String, Drive)] = [
         ("food symmetric", Drive(food: SIMD2(0.30, 0.30))),
         ("food symmetric limited", Drive(food: SIMD2(0.14, 0.14))),

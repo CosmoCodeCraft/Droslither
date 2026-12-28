@@ -84,6 +84,7 @@ final class NeuralRunner: @unchecked Sendable {
     private var batches = 0
     private var simMs = 0
     private var stimulated = false
+    var onFailure: (@MainActor (UUID) -> Void)?
 
     init(queue: DispatchQueue) { self.queue = queue }
 
@@ -125,6 +126,7 @@ final class NeuralRunner: @unchecked Sendable {
         let now = monotonic()
         guard let observation = snapshot.observation, observation.generation == generation,
               observation.scene.head != nil, observation.scene.forward != nil,
+              now - observation.scene.poseTime < SimulationClock.stimulusLifetime,
               now - observation.frame.time < SimulationClock.stimulusLifetime else {
             clock.reset()
             if stimulated { brain.pause(); stimulated = false }
@@ -133,7 +135,13 @@ final class NeuralRunner: @unchecked Sendable {
         guard let steps = clock.next(now: now, frameTime: observation.frame.time) else { return }
         let render = snapshot.showBrain && now - lastGlow >= 1.0 / 16
         if render { lastGlow = now }
-        guard let reading = brain.step(observation.scene.drive, render: render, fixedSteps: steps) else { return }
+        guard let reading = brain.step(observation.scene.drive, render: render, fixedSteps: steps) else {
+            timer?.cancel()
+            timer = nil
+            brain.pause()
+            DispatchQueue.main.async { [weak self] in self?.onFailure?(generation) }
+            return
+        }
         stimulated = true
         batches += 1
         simMs += reading.simulatedMilliseconds
