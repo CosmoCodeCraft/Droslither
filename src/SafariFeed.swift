@@ -7,12 +7,13 @@ struct SafariSnapshot: Decodable {
     let pose, camera: [Float]
     let food, prey: [[Float]]
     let snakes: [[[Float]]]
+    var aim: Float? = nil
 
     var valid: Bool {
         func row(_ a: [Float], _ count: Int) -> Bool {
             a.count == count && a.allSatisfy { $0.isFinite && abs($0) < 1_000_000 }
         }
-        return row(pose, 3) && row(camera, 6) && (0.001...20).contains(camera[2])
+        return (aim.map { $0.isFinite && abs($0) <= .pi } ?? true) && row(pose, 3) && row(camera, 6) && (0.001...20).contains(camera[2])
             && (100...32000).contains(camera[3]) && (100...32000).contains(camera[4])
             && food.count + prey.count <= 2400 && snakes.count <= 128
             && (food + prey).allSatisfy { row($0, 3) && $0[2] > 0 }

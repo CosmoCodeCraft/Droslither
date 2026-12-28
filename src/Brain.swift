@@ -44,6 +44,7 @@ struct BrainReading {
     let requestedRates: [SIMD2<Float>]
     let appliedRates: [SIMD2<Float>]
     let angle: Float
+    let escapeFraction: Float
     let boost: Bool
     let spikes: UInt32
     let simulatedMilliseconds: Int
@@ -213,8 +214,10 @@ final class Brain: @unchecked Sendable {
         // A small rate deadband rejects the nearly equal DNp01 transients seen
         // at stimulus onset. Clear directional responses retain the old gain.
         let directionalEscape = escapeDifference - min(6, max(-6, escapeDifference))
-        let target = (steering.y - steering.x) * settings.turnGain
-            + directionalEscape * settings.escapeGain
+        let pursuitDrive = (steering.y - steering.x) * settings.turnGain
+        let escapeDrive = directionalEscape * settings.escapeGain
+        let target = pursuitDrive + escapeDrive
+        let escapeFraction = abs(escapeDrive) / max(0.01, abs(pursuitDrive) + abs(escapeDrive))
         let command = tanh(target * 1.40)
         let targetAngle = abs(command) < 0.025 ? 0 : command
         let escapePeak = max(escape.x, escape.y)
@@ -233,7 +236,7 @@ final class Brain: @unchecked Sendable {
         let glow = render ? cloud.rows.map { rates[Int($0)] } : []
         let compute = ProcessInfo.processInfo.systemUptime - start
         return BrainReading(turnRate: steering, escapeRate: escape, sensoryRates: sensory, requestedRates: requested, appliedRates: applied,
-                            angle: turn, boost: boost, spikes: droslither_spikes_in_last_tick(sim),
+                            angle: turn, escapeFraction: escapeFraction, boost: boost, spikes: droslither_spikes_in_last_tick(sim),
                             simulatedMilliseconds: Int(ticks), computeMilliseconds: compute * 1000,
                             metalMilliseconds: metalMilliseconds,
                             speed: Double(ticks) / 1000 / max(elapsed, compute), glow: glow)

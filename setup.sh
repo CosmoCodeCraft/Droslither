@@ -133,7 +133,7 @@ if "$probe"; then
   cp "$project/config.json" "$staging/config.json"
   [[ $# != 0 ]] || set -- --probe
   case "$1" in
-    --probe|--mouse-probe|--vision-probe|--telemetry-probe|--frame-probe|--hud-probe|--layout-probe|--runtime-probe|--response-probe)
+    --probe|--mouse-probe|--vision-probe|--telemetry-probe|--frame-probe|--hud-probe|--layout-probe|--runtime-probe|--response-probe|--behavior-probe)
       "$candidate/Contents/MacOS/Droslither" "$@" ;;
     *) echo "Pass an isolated probe to --check." >&2; exit 2 ;;
   esac

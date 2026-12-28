@@ -1,9 +1,11 @@
 # Droslither
 
-This repository contains the independently written macOS application source and build instructions. The local bridge that includes FlySim implementation code is maintained outside this repository. To build from this checkout, obtain or implement the local bridge with permission to use it, place its `BrainBridge.c`, `BrainBridge.h` and `prepare_metal.py` in `src/` or set `DROSLITHER_BRIDGE_DIR` to their containing directory, then follow the installation instructions below. The bridge imports FlySim's C API and exposes `droslither_reset` and `droslither_spikes_in_last_tick` to Swift. The build fetches FlySim and FlyWire data from their upstream locations. FlySim, © 2026 Epromfoundry, Inc., is distributed separately under its educational license. FlyWire release data is CC BY-NC 4.0. [FlySim license](https://github.com/mikewolak/flysim/blob/fcd871e28956d58b7246bd69a9833a5b9a8a1a43/LICENSE) · [FlyWire guidelines](https://flywire.ai/guidelines)
-
 Локальное приложение macOS для эксперимента с FlyWire. Игра работает в отдельном окне Safari. Droslither захватывает отмеченный прямоугольник, стимулирует модель по видимым объектам и преобразует активность нисходящих нейронов в команды мыши.
 
+
+## 0.6.1 — Closed-loop steering
+
+Escape no longer triggers sustained game boost. Safari-mode steering uses the calibrated viewport centre. Threat input uses relative approach and bounded wall occupancy. See [behavior experiments and limitations](BEHAVIOR.md). Re-pair Safari to log browser aim and measured body heading.
 
 ## 0.6.0 — Optional local Safari game data
 

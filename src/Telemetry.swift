@@ -10,6 +10,7 @@ struct PerceptionSample: Encodable {
     let source: String
     let worldTime: Double?
     let worldSequence: Int?
+    let browserHeading, browserAim: Float?
     let frameAgeAtVisionMs, visionMs, frameAgeAtPerceptionReadyMs: Double
     let foreignThreat, boundaryThreat: [Float]
     let foodSectors: [Float]
@@ -56,6 +57,7 @@ struct MotorSample: Encodable {
     let commandID, frameID, batchID: Int
     let frameTime, dispatchTime, frameToDispatchMs: Double
     let x, y: Double
+    let commandedBearing: Double?
     let boost: Bool
 }
 

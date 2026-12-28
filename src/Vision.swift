@@ -20,15 +20,24 @@ struct VisionReading {
     let width, height: Int
     var worldTime: Double? = nil
     var worldSequence: Int? = nil
+    var browserHeading: Float? = nil
+    var browserAim: Float? = nil
     var inputTime: Double { min(poseTime, worldTime ?? poseTime) }
 
-    func cursor(_ angle: Float, target: Target) -> CGPoint? {
+    func cursorOrigin(head: SIMD2<Float>, target: Target) -> CGPoint {
+        // The game interprets the pointer relative to the viewport centre.
+        // A direct Safari feed requires a near-full-viewport calibration.
+        if worldTime != nil { return CGPoint(x: target.crop.midX, y: target.crop.midY) }
+        return CGPoint(x: target.crop.minX + Double(head.x) / Double(width) * target.crop.width,
+                       y: target.crop.minY + Double(head.y) / Double(height) * target.crop.height)
+    }
+
+    func cursor(_ angle: Float, target: Target, escapeFraction: Float = 0) -> CGPoint? {
         guard let head, let forward else { return nil }
-        let yaw = angle * 0.74
+        let yaw = angle * (0.74 + 0.66 * escapeFraction)
         let dir = SIMD2(forward.x * cos(yaw) - forward.y * sin(yaw),
                         forward.x * sin(yaw) + forward.y * cos(yaw))
-        let start = CGPoint(x: target.crop.minX + Double(head.x) / Double(width) * target.crop.width,
-                            y: target.crop.minY + Double(head.y) / Double(height) * target.crop.height)
+        let start = cursorOrigin(head: head, target: target)
         let safe = target.safe.insetBy(dx: 3, dy: 3)
         guard safe.contains(start) else { return nil }
         // Shorten along the neural bearing near the margin, preserving direction.
@@ -346,7 +355,7 @@ final class Vision: @unchecked Sendable {
             let boundaryPresence = simd_max(boundary.staticInput, provisional.staticInput)
             let proximity = one - (one - foreign.staticInput) * (one - boundaryPresence) * (one - uncertain.staticInput)
             looming = one - (one - foreign.dynamicInput) * (one - simd_max(boundary.dynamicInput, provisional.dynamicInput)) * (one - uncertain.dynamicInput)
-            drive.threat = one - (one - proximity * 0.58) * (one - looming * 0.90)
+            drive.threat = combineThreat(staticInput: proximity, looming: looming)
             if let motion, let interval {
                 let lateral = direction.x * motion.y - direction.y * motion.x
                 let intensity = min(0.64, simd_length(motion) / max(5, scale) * min(2, 0.037 / interval))
@@ -361,7 +370,8 @@ final class Vision: @unchecked Sendable {
                              boundaryBySide: boundary.staticInput, loomingBySide: looming, drive: drive,
                              foodSectors: food.sectors,
                              obstacleStimuli: foreign.obstacles + boundary.obstacles + uncertain.obstacles + provisional.obstacles,
-                             menu: false, width: width, height: height, worldTime: direct?.time, worldSequence: direct?.value.seq)
+                             menu: false, width: width, height: height, worldTime: direct?.time, worldSequence: direct?.value.seq,
+                             browserHeading: direct?.value.pose[2], browserAim: direct?.value.aim)
     }
 
     private func exclusions(for size: CGSize) -> ([CGRect], [UInt8]) {

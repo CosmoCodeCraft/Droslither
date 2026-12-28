@@ -25,7 +25,9 @@
       if (pts.length && d(pts[0]) > d(pts[pts.length-1])) pts.reverse();
       return [point(s), ...pts];
     });
-    const message = JSON.stringify({seq, state:"live", player:me.id, pose:[me.xx,me.yy,me.ang], camera,
+    const aim = Number.isFinite(w.xm) && Number.isFinite(w.ym) && Math.hypot(w.xm,w.ym) > 16
+      ? Math.atan2(w.ym,w.xm) : undefined;
+    const message = JSON.stringify({seq, aim, state:"live", player:me.id, pose:[me.xx,me.yy,me.ang], camera,
         food:w.foods.filter(food).map(pellet), prey:(w.preys||[]).filter(food).map(pellet), snakes});
     if (message.length > 500000) return reply({state:"idle"});
     ws.send(message);

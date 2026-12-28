@@ -3,8 +3,12 @@ import ApplicationServices
 import CoreImage
 
 signal(SIGPIPE, SIG_IGN)
-if CommandLine.arguments.contains("--response-probe") {
-    do { try responseProbe(); exit(0) }
+if CommandLine.arguments.contains("--response-probe") || CommandLine.arguments.contains("--behavior-probe") {
+    do {
+        if CommandLine.arguments.contains("--behavior-probe") { try behaviorProbe() }
+        else { try responseProbe() }
+        exit(0)
+    }
     catch {
         FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
         exit(1)

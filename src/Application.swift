@@ -57,7 +57,6 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastLoggedConfirmation: Int?
     private let overlaysToggle = NSButton(checkboxWithTitle: "Разметка", target: nil, action: nil)
     private let previewToggle = NSButton(checkboxWithTitle: "Предпросмотр", target: nil, action: nil)
-    private let boostToggle = NSButton(checkboxWithTitle: "Разрешить ускорение", target: nil, action: nil)
     private let renderToggle = NSButton(checkboxWithTitle: "3D-визуализация", target: nil, action: nil)
     private let resetToggle = NSButton(checkboxWithTitle: "Сбрасывать мозг между партиями", target: nil, action: nil)
     private let modelQueue = DispatchQueue(label: "local.droslither.model", qos: .userInitiated)
@@ -359,11 +358,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         overlaysToggle.target = self; overlaysToggle.action = #selector(toggleOverlays); overlaysToggle.state = .on
         resetToggle.state = settingsDefaults.object(forKey: "resetBetweenGames") as? Bool == false ? .off : .on
         resetToggle.target = self; resetToggle.action = #selector(changeModelPreference)
-        boostToggle.state = .off
         panel(settingsPanel, [safari, Dashboard.row([button("Обновить", #selector(refreshWindows)),
             button("Калибровать", #selector(calibrate))]),
             Dashboard.row([button("Разрешения macOS", #selector(permission)), button("Проверка мыши", #selector(testMouse))]),
-            Dashboard.row([previewToggle, overlaysToggle]), boostToggle,
+            Dashboard.row([previewToggle, overlaysToggle]),
             sourceStatus, Dashboard.row([button("Код Safari", #selector(pairSafari)),
                                          button("Только экран", #selector(useScreen))])], width: 330)
         func note(_ value: String) -> NSTextField {
@@ -885,7 +883,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             mouseConfirmation: confirmed.flatMap { $0.motor?.commandID == diagnostic?.motor?.commandID ? $0.confirmation : nil },
             previewCopyMs: previewCopyMs, brainDrawMs: brainDrawMs, score: scoreSnapshot(at: now),
             configuration: reason != nil ? settings : nil, confirmedObservation: newConfirmation, event: event,
-            automaticModelReset: resetToggle.state == .on, accelerationAllowed: boostToggle.state == .on))
+            automaticModelReset: resetToggle.state == .on, accelerationAllowed: false))
     }
 
     @objc private func toggleOverlays() {
@@ -1142,6 +1140,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             clusters: world.clusters.count, foreignBodies: world.foreign.count, boundarySpans: world.boundary.contour.count,
             head: scene.head != nil, tracked: scene.tracked, poseTime: scene.poseTime,
             source: scene.worldTime == nil ? "screen" : "safari", worldTime: scene.worldTime, worldSequence: scene.worldSequence,
+            browserHeading: scene.browserHeading, browserAim: scene.browserAim,
             frameAgeAtVisionMs: (visionStart - frame.time) * 1000,
             visionMs: (visionReady - visionStart) * 1000, frameAgeAtPerceptionReadyMs: (visionReady - frame.time) * 1000,
             foreignThreat: [scene.foreignBySide.x, scene.foreignBySide.y],
@@ -1169,7 +1168,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let neural = NeuralSample(output)
         latestNeural = neural
         var diagnostic = DiagnosticLink(perception: perceptionHistory.last(where: { $0.frameID == frame.id }), neural: neural)
-        let command = scene.cursor(reading.angle, target: current)
+        let command = scene.cursor(reading.angle, target: current, escapeFraction: reading.escapeFraction)
         if let command, let token, armed, mode == .running, current.permits(command) {
             let aim: CGPoint
             if let previousAim, let previousAimTime, current.permits(previousAim) {
@@ -1181,13 +1180,19 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             previousAimTime = now
             if let mouse {
                 commandID += 1
-                let boost = reading.boost && boostToggle.state == .on
+                // Giant fiber activity denotes a startle. Sustained game boost
+                // speeds up the approach without supplying a new heading.
+                let boost = false
                 let dispatchTime = monotonic()
                 if mouse.send(MousePacket(kind: "command", token: token, point: aim, boost: boost,
                                           time: min(frame.time, scene.inputTime), commandID: commandID)) {
+                    let bearing = scene.head.map { head in
+                        let origin = scene.cursorOrigin(head: head, target: current)
+                        return Double(atan2(aim.y - origin.y, aim.x - origin.x))
+                    }
                     recentMotor.append(MotorSample(commandID: commandID, frameID: frame.id, batchID: output.totalBatches, frameTime: frame.time,
                         dispatchTime: dispatchTime, frameToDispatchMs: (dispatchTime - frame.time) * 1000,
-                        x: aim.x, y: aim.y, boost: boost))
+                        x: aim.x, y: aim.y, commandedBearing: bearing, boost: boost))
                     diagnostic.motor = recentMotor.last
                     if recentMotor.count > 24 { recentMotor.removeFirst() }
                 }

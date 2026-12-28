@@ -67,7 +67,7 @@ struct ThreatStimulus {
 func encodeThreat(_ points: [SIMD2<Float>], prior: [SIMD2<Float>], pose: SensoryPose,
                   previousHead: SIMD2<Float>?, elapsed: Float?, cameraShift: SIMD2<Float>?,
                   kind: String, confidence: Float) -> ThreatStimulus {
-    let reach = min(pose.fieldSide * 0.64, max(pose.scale * 8, pose.fieldSide * 0.22))
+    let reach = min(pose.fieldSide * 0.64, max(pose.scale * 12, pose.fieldSide * 0.32))
     var result = ThreatStimulus()
     var occupancy = SIMD2<Float>.zero
     for point in points {
@@ -105,16 +105,21 @@ func encodeThreat(_ points: [SIMD2<Float>], prior: [SIMD2<Float>], pose: Sensory
                 }
             }
         }
-        let closing = min(1, max(0, ((relative ?? 0) - 0.7) / 8))
-        let motion = min(1, max(0, ((independent ?? 0) - 1) / 14))
-        let dynamicContribution = staticContribution * min(1, closing + motion * 0.25)
+        // Inverse time to contact gives the same response to equivalent
+        // retinal expansion at different zoom levels and absolute velocities.
+        let distanceWidths = distance / pose.scale
+        let closing = 1 - exp(-max(0, (relative ?? 0)) / max(0.5, distanceWidths))
+        let dynamicContribution = staticContribution * closing
         result.dynamicInput = simd_max(result.dynamicInput, dynamicContribution)
         result.obstacles.append(ObstacleStimulus(kind: kind, distanceBodyWidths: distance / pose.scale,
             azimuthRadians: angle, confidence: confidence, relativeClosingBodyWidthsPerSecond: relative,
-            independentClosingBodyWidthsPerSecond: independent, leftContribution: staticContribution.x * 0.58 + dynamicContribution.x * 0.9,
-            rightContribution: staticContribution.y * 0.58 + dynamicContribution.y * 0.9))
+            independentClosingBodyWidthsPerSecond: independent, leftContribution: staticContribution.x * 0.72 + dynamicContribution.x * 0.9,
+            rightContribution: staticContribution.y * 0.72 + dynamicContribution.y * 0.9))
     }
-    result.staticInput = result.staticInput * 0.83 + simd_min(result.staticInput, occupancy * 0.17)
+    // Broad surfaces add occupancy evidence, but saturation must preserve
+    // Drive's [0, 1] contract even when many nearby samples agree.
+    result.staticInput = simd_min(SIMD2(repeating: 1),
+        result.staticInput * 0.83 + simd_min(result.staticInput, occupancy * 0.17))
     return result
 }
 
@@ -130,6 +135,14 @@ func sensoryProbe() throws {
           abs(symmetric.input.x - symmetric.input.y) < 0.001,
           trail.input.x > trail.input.y + 0.15 else { throw Failure("Food sector symmetry or trail encoding failed.") }
 
+    let closeWall = Array(repeating: SIMD2<Float>(1, 6), count: 48)
+    let wall = encodeThreat(closeWall, prior: [], pose: pose, previousHead: nil,
+                            elapsed: nil, cameraShift: nil, kind: "boundary", confidence: 0.97)
+    guard wall.staticInput.max() <= 1,
+          combineThreat(staticInput: wall.staticInput, looming: SIMD2(repeating: 0.97)).max() <= 1 else {
+        throw Failure("Dense obstacle exceeded the neural input range.")
+    }
+
     let obstacle = SIMD2<Float>(34, 21)
     let stationary = encodeThreat([obstacle], prior: [obstacle], pose: pose, previousHead: .zero,
                                   elapsed: 1 / 30, cameraShift: nil, kind: "boundary", confidence: 0.9)
@@ -142,4 +155,9 @@ func sensoryProbe() throws {
     guard stationary.staticInput.y > 0.15, stationary.dynamicInput.y == 0,
           fast.dynamicInput.y > slow.dynamicInput.y, slow.dynamicInput.y > 0.05,
           flank.staticInput.y > 0.10 else { throw Failure("Static, flank or time-normalized looming response failed.") }
+}
+
+func combineThreat(staticInput: SIMD2<Float>, looming: SIMD2<Float>) -> SIMD2<Float> {
+    let one = SIMD2<Float>(repeating: 1)
+    return one - (one - staticInput * 0.72) * (one - looming * 0.90)
 }
