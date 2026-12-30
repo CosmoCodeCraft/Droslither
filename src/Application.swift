@@ -1852,28 +1852,16 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if let safetyReceiptURL, mouseTested { try? FileManager.default.removeItem(at: safetyReceiptURL) }
         mouseTested = false
         halt(.paused, "Проверка временно перемещает курсор внутри синего окна Droslither.")
-        let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 460, height: 230),
-                            styleMask: [.titled], backing: .buffered, defer: false)
-        panel.title = "Проверка мыши · оставьте указатель в покое на 2 секунды"
-        panel.isReleasedWhenClosed = false
-        panel.animationBehavior = .none
-        panel.collectionBehavior = [.moveToActiveSpace]
         settingsPanel.close()
         modelPanel.close()
-        panel.level = .floating
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
-        let surface = MouseTestView()
+        let (panel, surface) = makeMouseTestPanel()
         surface.event = { [weak self, weak panel] event in
             guard let panel, self?.testingPanel === panel else { return }
             if event == "down" { self?.testDown = true }
             if event == "up" { self?.testUp = true }
         }
-        panel.contentView = surface
-        panel.center()
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
         testingPanel = panel
+        showMouseTestPanel(panel)
         testFinishing = false
         testDown = false; testUp = false; testPointer = false; testPhase = 0
         prepareTest(panel, deadline:monotonic()+1.6)
@@ -1883,10 +1871,15 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self,weak panel] in
             guard let self, let panel, self.testingPanel === panel, !self.testFinishing, self.token == nil else { return }
             let row = WindowSnapshot.list().first { $0.id == CGWindowID(panel.windowNumber) && $0.pid == getpid() }
-            let safe = row.flatMap { Target.make(window:$0,crop:$0.bounds.insetBy(dx:35,dy:41),inset:15) }
-            let problem = safe?.inactiveReason()
+            let safe = row.flatMap { mouseTestTarget($0) }
+            let problem = safe?.inactiveReason(test: true)
             if safe == nil || problem != nil || monotonic() < deadline-1.25 {
-                if monotonic() >= deadline { self.finishMouseTest(problem ?? "Тестовое окно недоступно."); return }
+                if monotonic() >= deadline {
+                    let unavailable = row == nil ? "Окно проверки Droslither не видно. [window]"
+                        : "Область проверки должна целиком находиться на одном дисплее. [geometry]"
+                    self.finishMouseTest(problem ?? unavailable)
+                    return
+                }
                 if NSApp.isActive { panel.orderFront(nil) }
                 self.prepareTest(panel,deadline:deadline)
                 return

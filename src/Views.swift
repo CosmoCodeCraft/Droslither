@@ -479,3 +479,55 @@ final class MouseTestView: NSView {
         text.draw(at: CGPoint(x: (bounds.width - size.width) / 2, y: bounds.height * 0.66), withAttributes: attrs)
     }
 }
+
+@MainActor
+func makeMouseTestPanel() -> (NSPanel, MouseTestView) {
+    let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 460, height: 230),
+                        styleMask: [.titled], backing: .buffered, defer: false)
+    panel.title = "Проверка мыши · оставьте указатель в покое на 2 секунды"
+    panel.isReleasedWhenClosed = false
+    panel.animationBehavior = .none
+    panel.collectionBehavior = [.moveToActiveSpace]
+    panel.level = .normal
+    panel.isFloatingPanel = false
+    panel.hidesOnDeactivate = false
+    let surface = MouseTestView()
+    panel.contentView = surface
+    return (panel, surface)
+}
+
+@MainActor
+func showMouseTestPanel(_ panel: NSPanel) {
+    panel.center()
+    NSApp.activate(ignoringOtherApps: true)
+    panel.makeKeyAndOrderFront(nil)
+}
+
+func mouseTestTarget(_ window: WindowSnapshot) -> Target? {
+    Target.make(window: window, crop: window.bounds.insetBy(dx: 35, dy: 41), inset: 15)
+}
+
+@MainActor
+func verifyMouseTestWindow() throws {
+    let (panel, _) = makeMouseTestPanel()
+    showMouseTestPanel(panel)
+    defer { panel.orderOut(nil) }
+
+    let deadline = monotonic() + 1.6
+    var rejection = "Окно проверки Droslither не видно. [window]"
+    repeat {
+        let windows = WindowSnapshot.list()
+        if let row = windows.first(where: { $0.id == CGWindowID(panel.windowNumber) && $0.pid == getpid() }),
+           let target = mouseTestTarget(row) {
+            if let problem = target.inactiveReason(test: true) {
+                rejection = problem
+                if problem.contains("[level") { break }
+            } else {
+                print("Mouse test panel passed on WindowServer with layer=\(row.layer), real bounds, focus and occlusion checks.")
+                return
+            }
+        }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+    } while monotonic() < deadline
+    throw Failure(rejection)
+}

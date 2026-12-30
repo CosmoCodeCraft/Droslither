@@ -3,6 +3,12 @@
 Локальное приложение macOS для эксперимента с FlyWire. Игра работает в отдельном окне Safari. Droslither захватывает отмеченный прямоугольник, стимулирует модель по видимым объектам и преобразует активность нисходящих нейронов в команды мыши.
 
 
+## 0.10.1 — Mouse verification
+
+The verification panel runs at normal window level and uses the same confinement checks as the game. Errors identify the test panel and distinguish focus, window level, geometry and occlusion.
+
+With the installed app closed, run `open -n -W -a "$PWD/Droslither.app" --args --mouse-window-check` to exercise the production panel against WindowServer. This check opens and closes the panel without posting input. To verify cursor movement, mouse down/up, watchdog release and the emergency shortcut, run «Проверка мыши» in the app and follow its prompts.
+
 ## 0.10.0 — Neural validation and closed-loop tests
 
 [Methods, measurements and limitations](VALIDATION10.md) · [Offline results](results10.json)

@@ -115,6 +115,19 @@ if CommandLine.arguments.contains("--mouse-guard") {
     MouseGuard().run()
     exit(0)
 }
+if entry == "--mouse-window-check" {
+    lockSession()
+    do {
+        try MainActor.assumeIsolated {
+            NSApplication.shared.setActivationPolicy(.regular)
+            try verifyMouseTestWindow()
+        }
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
+}
 if CommandLine.arguments.contains("--check-permissions") {
     print("screenRecording=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted()) inputMonitoring=\(CGPreflightListenEventAccess()) post=\(CGPreflightPostEventAccess())")
     exit(0)

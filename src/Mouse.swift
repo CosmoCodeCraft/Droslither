@@ -102,32 +102,45 @@ struct Target: Codable, Equatable {
         return CGSize(width: mode.pixelWidth, height: mode.pixelHeight)
     }
 
-    func active(at point: CGPoint? = nil) -> Bool { inactiveReason(at: point) == nil }
+    func active(at point: CGPoint? = nil, test: Bool = false) -> Bool {
+        inactiveReason(at: point, test: test) == nil
+    }
 
-    func inactiveReason(at point: CGPoint? = nil) -> String? {
+    func inactiveReason(at point: CGPoint? = nil, test: Bool = false) -> String? {
         let foreground = WindowSnapshot.foregroundPID()
         guard foreground == pid else {
-            return "Safari не на переднем плане. Переключитесь на выбранное окно. [focus expected=\(pid) actual=\(foreground ?? -1)]"
+            let guidance = test ? "Вернитесь к окну проверки Droslither." : "Вернитесь к выбранному окну Safari."
+            return "Целевое приложение не на переднем плане. \(guidance) [focus expected=\(pid) actual=\(foreground ?? -1)]"
         }
         guard CGDisplayIsActive(display) != 0, CGDisplayBounds(display) == displayBounds,
               Self.pixels(display) == displayPixels else {
-            return "Изменились параметры дисплея. Проверьте калибровку. [display id=\(display)]"
+            let guidance = test ? "Повторите проверку мыши." : "Проверьте калибровку."
+            return "Изменились параметры дисплея. \(guidance) [display id=\(display)]"
         }
-        return windowRejection(in: WindowSnapshot.list(), at: point)
+        return windowRejection(in: WindowSnapshot.list(), at: point, test: test)
     }
 
-    func windowRejection(in windows: [WindowSnapshot], at point: CGPoint? = nil) -> String? {
+    func windowRejection(in windows: [WindowSnapshot], at point: CGPoint? = nil, test: Bool = false) -> String? {
+        let name = test ? "окна проверки Droslither" : "окна Safari"
+        let retry = test ? "Повторите проверку мыши." : "Проверьте область игры."
         guard let current = windows.first(where: { $0.id == id && $0.pid == pid }) else {
-            return "Выбранное окно Safari скрыто или закрыто. Откройте его. [window ID=\(id) PID=\(pid) not on screen]"
+            return "Окно не видно на экране. \(retry) [window ID=\(id) PID=\(pid) not on screen]"
         }
-        guard current.usableWindow, current.bounds == window else {
-            return "Изменилась геометрия окна Safari. Проверьте область игры. [geometry expected=\(window) actual=\(current.bounds) layer=\(current.layer)]"
+        guard current.layer == 0 else {
+            return "Недопустимый уровень \(name). \(retry) [level expected=0 actual=\(current.layer)]"
+        }
+        guard current.bounds.width >= 160, current.bounds.height >= 120, current.bounds == window else {
+            return "Изменилась геометрия \(name). \(retry) [geometry expected=\(window) actual=\(current.bounds)]"
         }
         if !title.isEmpty, !current.title.isEmpty, current.title != title {
-            return "Изменилась вкладка Safari. Вернитесь к игровой вкладке. [title changed for window \(id)]"
+            return test ? "Изменился заголовок окна проверки Droslither. \(retry) [title changed for window \(id)]"
+                        : "Изменилась вкладка Safari. Вернитесь к игровой вкладке. [title changed for window \(id)]"
         }
         let check = point ?? CGPoint(x: safe.midX, y: safe.midY)
-        guard permits(check) else { return "Команда за пределами игровой области. [point outside safe crop]" }
+        guard permits(check) else {
+            let area = test ? "окна проверки" : "игровой области"
+            return "Команда за пределами \(area). [point outside safe crop]"
+        }
         let covering = windows.first { candidate in
             guard candidate.layer >= 0 && candidate.bounds.contains(check) else { return false }
             let backdrop = candidate.owner == "Dock" && candidate.layer != 0
@@ -140,7 +153,7 @@ struct Target: Codable, Equatable {
             return !backdrop && !cursor
         }
         guard covering?.id == id else {
-            return "Точка игры перекрыта. Освободите игровую область. [occlusion expected=\(id) actual=\(covering?.id ?? 0) owner=\(covering?.owner ?? "-") layer=\(covering?.layer ?? -1) rect=\(covering?.bounds ?? .zero)]"
+            return "Точка внутри \(name) перекрыта. Освободите её. [occlusion expected=\(id) actual=\(covering?.id ?? 0) owner=\(covering?.owner ?? "-") layer=\(covering?.layer ?? -1) rect=\(covering?.bounds ?? .zero)]"
         }
         return nil
     }
@@ -252,7 +265,7 @@ final class MouseGuard {
         guard let heldAt, let target else { return }
         self.heldAt = nil
         let cursor = CGEvent(source: nil)?.location
-        if let cursor, target.active(at: cursor),
+        if let cursor, target.active(at: cursor, test: test),
            !CGEventSource.buttonState(.hidSystemState, button: .left) {
             _ = post(.leftMouseUp, cursor)
         } else {
@@ -281,7 +294,7 @@ final class MouseGuard {
     private func tick() {
         guard let target else { return }
         if gate.expired(at: monotonic()) { stop("Watchdog: истёк срок команды."); return }
-        if let problem = target.inactiveReason() { stop(problem); return }
+        if let problem = target.inactiveReason(test: test) { stop(problem); return }
         if let tap, !CGEvent.tapIsEnabled(tap: tap) { stop("Системный монитор ввода отключён."); return }
         let now = monotonic()
         if let lastCommandPoint, let cursor = CGEvent(source: nil)?.location,
@@ -342,7 +355,7 @@ final class MouseGuard {
                 notice("paused", "Физическая кнопка мыши нажата. Отпустите её и повторите.", session: input.token)
                 return
             }
-            if let problem = candidate.inactiveReason() {
+            if let problem = candidate.inactiveReason(test: input.test) {
                 logger.notice("Arm rejected: \(problem, privacy: .public)")
                 notice("paused", problem, session: input.token)
                 return
@@ -357,7 +370,7 @@ final class MouseGuard {
         case "command":
             guard !waiting, let target, gate.allows(input, at: now), let point = input.point else { return }
             if gate.expired(at: now) { stop("Watchdog: истёк срок команды."); return }
-            if let problem = target.inactiveReason(at: point) { stop(problem); return }
+            if let problem = target.inactiveReason(at: point, test: test) { stop(problem); return }
             guard heldAt != nil || !CGEventSource.buttonState(.hidSystemState, button: .left) else {
                 stop("Ручное управление мышью.")
                 return
@@ -381,7 +394,7 @@ final class MouseGuard {
             commands += 1
             if heldAt != nil { heldAt = point }
             if input.boost && heldAt == nil {
-                guard target.active(at: point), gate.allows(input, at: monotonic()),
+                guard target.active(at: point, test: test), gate.allows(input, at: monotonic()),
                       !gate.expired(at: monotonic()), !CGEventSource.buttonState(.hidSystemState, button: .left),
                       post(.leftMouseDown, point) else { stop("Не удалось нажать кнопку мыши."); return }
                 heldAt = point
@@ -515,6 +528,7 @@ func mouseProbe() throws {
     let selected = WindowSnapshot(id: 1, pid: 23, bounds: rect, layer: 0, title: "", owner: "Safari")
     let sibling = WindowSnapshot(id: 2, pid: 23, bounds: rect.offsetBy(dx: 900, dy: 0), layer: 0, title: "", owner: "Safari")
     let resized = WindowSnapshot(id: 1, pid: 23, bounds: rect.insetBy(dx: 20, dy: 20), layer: 0, title: "", owner: "Safari")
+    let raised = WindowSnapshot(id: 1, pid: 23, bounds: rect, layer: 3, title: "", owner: "Safari")
     let occluder = WindowSnapshot(id: 2, pid: 23, bounds: rect, layer: 0, title: "", owner: "Safari")
     let cursor = WindowSnapshot(id: 99, pid: 8, bounds: CGRect(x: -3, y: -3, width: 28, height: 40),
         layer: Int(CGWindowLevelForKey(.cursorWindow)), title: "", owner: "Window Server")
@@ -529,10 +543,11 @@ func mouseProbe() throws {
     }
     guard target.windowRejection(in: [sibling])?.contains("not on screen") == true,
           target.windowRejection(in: [resized])?.contains("[geometry") == true,
+          target.windowRejection(in: [raised])?.contains("[level expected=0 actual=3]") == true,
           target.windowRejection(in: [occluder, selected])?.contains("[occlusion") == true else {
         throw Failure("Selected-window rejection reasons were inconsistent.")
     }
-    print("Selected-window gate: 10/10 valid samples, hidden, resized and occluded cases rejected distinctly.")
+    print("Selected-window gate: 10/10 valid samples, hidden, resized, elevated and occluded cases rejected distinctly.")
     var gate = MouseGate()
     gate.arm(token, at: 7)
     let valid = MousePacket(kind: "command", token: token, point: point, time: 7)
