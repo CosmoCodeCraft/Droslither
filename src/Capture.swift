@@ -91,7 +91,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     func receivedCount() -> Int { lock.withLock { count } }
 
     @MainActor
-    func hudImages(center: Bool) async -> (CGImage?, CGImage?) {
+    func hudImages(center: Bool, scoreRegion: CGRect) async -> (CGImage?, CGImage?) {
         guard let (filter, source) = hudSource else { return (nil, nil) }
         let current = generation
         func image(_ fraction: CGRect) async -> CGImage? {
@@ -106,7 +106,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             config.showsCursor = false
             return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         }
-        let score = await image(HUDRecognition.scoreRegion)
+        let score = await image(scoreRegion)
         let menu = center ? await image(HUDRecognition.menuRegion) : nil
         guard current == generation else { return (nil, nil) }
         return (score, menu)
@@ -136,6 +136,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             latest = nil
             return true
         }
-        if current { DispatchQueue.main.async { [weak self] in self?.onError?(error.localizedDescription) } }
+        if current { DispatchQueue.main.async { [weak self] in guard let self, self.lock.withLock({ self.stream === stream }) else { return }
+            self.onError?(error.localizedDescription) } }
     }
 }

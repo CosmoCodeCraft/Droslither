@@ -3,6 +3,43 @@ import ApplicationServices
 import CoreImage
 
 signal(SIGPIPE, SIG_IGN)
+// Do not let a second invocation of this installation run a live helper
+// alongside the laboratory. Probes use a distinct, isolated build path.
+let entry = CommandLine.arguments.dropFirst().first ?? ""
+let labEntries = ["--lab","--lab-ui-check","--lab-check","--lab-batch"]
+if CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--lab") }) && !labEntries.contains(entry) {
+    FileHandle.standardError.write(Data("Укажите режим лаборатории первым аргументом.\n".utf8))
+    exit(2)
+}
+func lockSession() {
+    let lockURL = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(".droslither-session")
+    let fd = open(lockURL.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+        FileHandle.standardError.write(Data("Закройте запущенную копию или откройте лабораторию через меню «Сеанс».\n".utf8))
+        exit(1)
+    }
+}
+if labEntries.contains(entry) { lockSession() }
+if entry == "--lab" || entry == "--lab-ui-check" {
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared
+        let lab = LabWindow()
+        app.delegate = lab
+        app.setActivationPolicy(.regular)
+        withExtendedLifetime(lab) { app.run() }
+    }
+    exit(0)
+}
+if let flag = CommandLine.arguments.dropFirst().first, ["--lab-batch","--lab-check"].contains(flag) {
+    do {
+        if flag == "--lab-check" { try labCheck() }
+        else { try labBatch(Array(CommandLine.arguments.dropFirst(2))) }
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
+}
 if CommandLine.arguments.contains("--response-probe") || CommandLine.arguments.contains("--behavior-probe") {
     do {
         if CommandLine.arguments.contains("--behavior-probe") { try behaviorProbe() }
@@ -98,10 +135,11 @@ if CommandLine.arguments.contains("--probe") || CommandLine.arguments.contains("
         exit(1)
     }
 }
+lockSession()
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = Application()
     app.delegate = delegate
     app.setActivationPolicy(.regular)
-    app.run()
+    withExtendedLifetime(delegate) { app.run() }
 }

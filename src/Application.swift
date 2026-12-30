@@ -4,7 +4,7 @@ import simd
 import os
 
 @MainActor
-final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, NSTabViewDelegate {
     private enum Mode: String {
         case loading = "Загрузка"
         case ready = "Готовность"
@@ -17,6 +17,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case failure = "Ошибка"
     }
 
+    private let countdown = NSPopUpButton()
+    private var activationDeadline = 0.0
+    private var lastRaise = 0.0
+    private var rebinding = false
     private var mode: Mode = .loading
     private let logger = Logger(subsystem: "local.droslither.app", category: "session")
     private let capture = Capture()
@@ -31,6 +35,31 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let help = NSTextField(wrappingLabelWithString: "")
     private let data = NSTextField(labelWithString: "FlyWire FAFB v783")
     private let dashboard = Dashboard()
+    private let primary = NSButton(title: "Подготовка…", target: nil, action: nil)
+    private let readiness = ReadinessStrip(frame: .zero)
+    private var poseIssue: String?
+    private var pendingRound: RoundContinuation?
+    private var activeProof: UInt32?
+    private var recoveryID = UUID()
+    private var referenceTarget: Target?
+    private var captureError = false
+    private var testFinishing = false
+    private let autoRound = NSButton(checkboxWithTitle: "Автоматически начинать новую партию", target: nil, action: nil)
+    private let editHUD = NSButton(checkboxWithTitle: "Править зоны", target: nil, action: nil)
+    private var defaultRegions = PerceptionSettings().hud
+    private var regionRevision = 0
+    private let details = NSTextView()
+    private let search = NSSearchField()
+    private let eventSeverity = NSPopUpButton()
+    private let plot = ResearchPlot()
+    private var events: [WorkspaceEvent] = []
+    private var research: [ResearchSample] = []
+    private var observingModel = false
+    private weak var observeButton: NSButton?
+    private let tabs = NSTabView()
+    private let overviewHost = NSView()
+    private let neuralHost = NSView()
+    private var visualPins: [NSLayoutConstraint] = []
     private let recordingToggle = NSButton(checkboxWithTitle: "Запись JSONL", target: nil, action: nil)
     private let recordingMode = NSPopUpButton()
     private let recordingStatus = NSTextField(labelWithString: "")
@@ -122,6 +151,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var visibleBrainDemo: Bool { CommandLine.arguments.contains("--visible-brain-demo") }
     private var showDiagnostic: Bool { previewToggle.state == .on }
     private var showBrain: Bool { renderToggle.state == .on }
+    private var renderBrain: Bool {
+        let page = tabs.selectedTabViewItem?.identifier as? String
+        return showBrain && (page == "overview" || page == "neural")
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildUI()
@@ -132,10 +165,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         loadSafetyReceipt()
         score.best = settingsDefaults.object(forKey: "bestLength") as? Int
         if recordingToggle.state == .on { openRecording() }
-        capture.onError = { [weak self] error in self?.halt(.failure, "Захват остановлен: \(error)") }
+        capture.onError = { [weak self] error in self?.captureError = true; self?.halt(.failure, "Захват остановлен: \(error)") }
         preview.selected = { [weak self] point, frame in self?.sampleHead(point, frame) }
         if !visibleBrainDemo { connectMouse() }
-        window.center()
+        if !window.setFrameUsingName("ResearchWorkspace") { window.center() }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         logger.notice("Application window opened")
@@ -150,7 +183,16 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let settings = try Settings.load()
             self.settings = settings
             logTelemetry(at: monotonic(), reason: "Конфигурация загружена.", event: "configuration")
-            vision = Vision(radius: settings.headSearchRadius, settings: settings.perception ?? PerceptionSettings())
+            var perception = settings.perception ?? PerceptionSettings()
+            defaultRegions = perception.hud
+            if let data = settingsDefaults.data(forKey: "hudRegions"),
+               let regions = try? JSONDecoder().decode([[Float]].self, from: data),
+               regions.count == defaultRegions.count, regions.allSatisfy({ $0.count == 4 &&
+                 $0.allSatisfy { $0.isFinite && $0 >= 0 } && $0[2] > 0 && $0[3] > 0 &&
+                 $0[0]+$0[2] <= 1.0001 && $0[1]+$0[3] <= 1.0001 }) { perception.hud = regions }
+            preview.regions = perception.hud
+            preview.changedHUD = { [weak self] in self?.applyRegions($0) }
+            vision = Vision(radius: settings.headSearchRadius, settings: perception)
             modelQueue.async { [weak self] in
                 let result = Result { try Brain(Bundle.main.resourceURL!, settings: settings) }
                 DispatchQueue.main.async { [weak self] in self?.loaded(result) }
@@ -275,29 +317,62 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func verifyControlLayout() throws {
         buildUI()
-        window.setContentSize(CGSize(width: 850, height: 690))
+        window.setContentSize(CGSize(width: 660, height: 520))
+        guard let content = window.contentView else { throw Failure("Workspace content was not created.") }
+        for index in 0..<4 {
+            tabs.selectTabViewItem(at: index)
+            content.layoutSubtreeIfNeeded()
+            let bounds = primary.convert(primary.bounds, to: content)
+            guard bounds.width > 45, content.bounds.contains(bounds),
+                  let page = tabs.selectedTabViewItem?.view, page.bounds.height > 200 else {
+                throw Failure("Workspace controls do not fit on page \(index).")
+            }
+        }
+        tabs.selectTabViewItem(at: 0)
         previewToggle.state = .on
         togglePreview()
-        guard let content = window.contentView else { throw Failure("Интерфейс не создан.") }
         content.layoutSubtreeIfNeeded()
-        func children(_ parent: NSView) -> [NSView] {
-            parent.subviews + parent.subviews.flatMap(children)
+        visual.layoutSubtreeIfNeeded()
+        guard brainView.frame.width > 100, preview.frame.width > 100 else { throw Failure("Overview panes collapsed.") }
+        if let path = ProcessInfo.processInfo.environment["DROSLITHER_WORKSPACE_SNAPSHOT"],
+           let resources = Bundle.main.resourceURL {
+            let model = try Brain(resources, settings: Settings.load())
+            brain = model
+            brainView.configure(model.cloud)
+            window.collectionBehavior = [.moveToActiveSpace]
+            window.setContentSize(CGSize(width: 1130, height: 790))
+            window.center()
+            window.orderFrontRegardless()
+            defer { window.orderOut(nil) }
+            setMode(.paused, "Диагностический просмотр. Управление выключено.")
+            for _ in 0..<10 {
+                if let reading = model.step(Drive(food: SIMD2(1, 0)), fixedSteps: 30) {
+                    brainView.update(reading.glow, elapsed: 0.12)
+                }
+            }
+            refreshDashboard(at: monotonic())
+            content.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+            guard let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) else {
+                throw Failure("Could not capture the workspace content.")
+            }
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            guard let data = bitmap.representation(using: .png, properties: [:]) else {
+                throw Failure("Could not encode workspace PNG.")
+            }
+            try data.write(to: URL(fileURLWithPath: path), options: .atomic)
         }
-        let labels = Set(["Ввод и экран…", "Модель…", "Начать", "Стоп автоуправления", "Запись JSONL"])
-        let controls = children(content).compactMap { $0 as? NSButton }.filter { labels.contains($0.title) }
-        let visible = controls.allSatisfy { button in
-            let bounds = button.convert(button.bounds, to: content)
-            return !button.isHidden && bounds.width > 30 && bounds.height > 10 && content.bounds.contains(bounds)
-        }
-        guard controls.count == labels.count, visible else {
-            throw Failure("Обязательные элементы не помещаются при включённом предпросмотре.")
-        }
-        print("AppKit layout OK: gameplay, settings and recording visible at minimum-size preview.")
+        print("Workspace layout passed on all four pages at 660×520.")
     }
 
     private func buildUI() {
         window.title = "Droslither"
-        window.minSize = CGSize(width: 850, height: 710)
+        window.minSize = CGSize(width: 660, height: 520)
+        window.setFrameAutosaveName("ResearchWorkspace")
+        let toolbar = NSToolbar(identifier: "ResearchToolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        window.toolbar = toolbar
         window.delegate = self
         window.isReleasedWhenClosed = false
         let mainMenu = NSMenu()
@@ -312,6 +387,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("Обновить окна Safari", #selector(refreshWindows), ""),
             ("Калибровать", #selector(calibrate), "k"),
             ("Проверка мыши", #selector(testMouse), "t"),
+            ("Открыть автономную лабораторию", #selector(enterLab), "l"),
             ("Проверка 3D", #selector(testBrainDisplay), "b"),
             ("Разрешения macOS", #selector(permission), ""),
             ("Начать", #selector(begin), ""),
@@ -327,7 +403,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sessionItem.submenu = sessionMenu
         mainMenu.addItem(sessionItem)
         NSApp.mainMenu = mainMenu
-        window.appearance = NSAppearance(named: .darkAqua)
+
 
         func button(_ title: String, _ action: Selector) -> NSButton {
             let item = NSButton(title: title, target: self, action: action)
@@ -344,26 +420,42 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             popover.contentSize = CGSize(width: width, height: max(96, stack.fittingSize.height))
             popover.behavior = .transient
         }
-        safari.widthAnchor.constraint(equalToConstant: 280).isActive = true
         safari.target = self
         safari.action = #selector(selectWindow)
         safari.addItem(withTitle: "Окно Safari")
-        let start = button("Начать", #selector(begin))
-        start.bezelColor = .systemTeal
-        let actions = Dashboard.row([start, button("Пауза", #selector(pause)),
-            button("Возобновить", #selector(resume)), button("Стоп автоуправления", #selector(stop)),
-            NSView(), button("Ввод и экран…", #selector(openInputSettings)), button("Модель…", #selector(openModelSettings))])
+        primary.target = self
+        primary.action = #selector(primaryAction)
+        primary.bezelStyle = .rounded
+        primary.keyEquivalent = "\r"
+        let emergency = button("Аварийный стоп", #selector(stop))
+        emergency.setAccessibilityLabel("Аварийный стоп, Control Option S")
+        emergency.toolTip = "Ctrl+Option+S"
+        countdown.addItems(withTitles: ["Без задержки", "1 секунда", "2 секунды", "3 секунды", "4 секунды", "5 секунд"])
+        countdown.selectItem(at: max(0, min(5, settingsDefaults.integer(forKey: "controlCountdown"))))
+        countdown.target = self
+        countdown.action = #selector(setCountdown)
+        let actions = Dashboard.row([primary, emergency, NSView(), countdown])
         previewToggle.target = self; previewToggle.action = #selector(togglePreview)
         renderToggle.target = self; renderToggle.action = #selector(toggleRender); renderToggle.state = .on
         overlaysToggle.target = self; overlaysToggle.action = #selector(toggleOverlays); overlaysToggle.state = .on
         resetToggle.state = settingsDefaults.object(forKey: "resetBetweenGames") as? Bool == false ? .off : .on
         resetToggle.target = self; resetToggle.action = #selector(changeModelPreference)
-        panel(settingsPanel, [safari, Dashboard.row([button("Обновить", #selector(refreshWindows)),
-            button("Калибровать", #selector(calibrate))]),
+        autoRound.target = self; autoRound.action = #selector(toggleAuto)
+        editHUD.target = self; editHUD.action = #selector(toggleEditor)
+        let layers = ["Зоны", "Тела и край", "Еда", "Курс"].enumerated().map { i, name in
+            let item = NSButton(checkboxWithTitle: name, target: self, action: #selector(overlayLayer(_:)))
+            item.tag = i
+            item.state = settingsDefaults.bool(forKey: "hideLayer\(i)") ? .off : .on
+            if item.state == .off { preview.layers.remove(i) }
+            return item
+        }
+        panel(settingsPanel, [
+            autoRound, Dashboard.row(layers),
+            Dashboard.row([editHUD,button("Вернуть зоны", #selector(restoreHUD))]),
             Dashboard.row([button("Разрешения macOS", #selector(permission)), button("Проверка мыши", #selector(testMouse))]),
             Dashboard.row([previewToggle, overlaysToggle]),
             sourceStatus, Dashboard.row([button("Код Safari", #selector(pairSafari)),
-                                         button("Только экран", #selector(useScreen))])], width: 330)
+                                         button("Только экран", #selector(useScreen))])], width: 365)
         func note(_ value: String) -> NSTextField {
             let text = NSTextField(wrappingLabelWithString: value)
             text.preferredMaxLayoutWidth = 297
@@ -392,30 +484,228 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         help.textColor = .secondaryLabelColor
         help.maximumNumberOfLines = 2
         help.heightAnchor.constraint(equalToConstant: 33).isActive = true
-        let keys = NSTextField(labelWithString: "Ctrl+Option  P Пауза   R Возобновить   S Стоп   Q Выход   1 / 2 Углы   3 Образец головы")
-        keys.textColor = .secondaryLabelColor
-        keys.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-        preview.isHidden = true
-        visual.setContentHuggingPriority(.defaultLow, for: .vertical)
-        visual.heightAnchor.constraint(greaterThanOrEqualToConstant: 155).withPriority(.defaultHigh)
-        let strips = [dashboard.metricStrip(), dashboard.stateStrip(), visual, dashboard.rateTables(),
-                      help, actions, recording]
-        let stack = Dashboard.column([data] + strips + [keys], spacing: 9)
-        stack.edgeInsets = NSEdgeInsets(top: 13, left: 16, bottom: 13, right: 16)
+        readiness.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        previewToggle.state = settingsDefaults.object(forKey: "workspacePreview") as? Bool == false ? .off : .on
+        preview.isHidden = !showDiagnostic
+        safari.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
+
+        func stack(_ views: [NSView], in parent: NSView, inset: CGFloat = 12) {
+            let column = Dashboard.column(views, spacing: 9)
+            column.edgeInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
+            column.translatesAutoresizingMaskIntoConstraints = false
+            parent.addSubview(column)
+            NSLayoutConstraint.activate([column.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
+                column.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
+                column.topAnchor.constraint(equalTo: parent.topAnchor),
+                column.bottomAnchor.constraint(equalTo: parent.bottomAnchor)] +
+                views.map { $0.widthAnchor.constraint(equalTo: parent.widthAnchor, constant: -2 * inset) })
+        }
+
+        func page(_ title: String, _ identifier: String, _ views: [NSView]) {
+            let item = NSTabViewItem(identifier: identifier)
+            item.label = title
+            item.view = NSView()
+            stack(views, in: item.view!)
+            tabs.addTabViewItem(item)
+        }
+        let connection = Dashboard.row([safari, button("Обновить", #selector(refreshWindows)),
+            button("Калибровать", #selector(calibrate)), button("Код Safari", #selector(pairSafari)), NSView()])
+        overviewHost.setContentHuggingPriority(.defaultLow, for: .vertical)
+        neuralHost.setContentHuggingPriority(.defaultLow, for: .vertical)
+        page("Обзор", "overview", [connection, readiness, dashboard.metricStrip(), overviewHost])
+        let observe = button("Симуляция без мыши", #selector(toggleObservation))
+        observeButton = observe
+        page("Нейронная модель", "neural", [data,
+            Dashboard.row([button("Сбросить камеру", #selector(resetCamera)),
+                           observe,
+                           button("Параметры модели…", #selector(openModelSettings)), NSView()]),
+            neuralHost, dashboard.rateTables()])
+        let timeSpan = NSPopUpButton()
+        timeSpan.addItems(withTitles: ["15 с", "30 с", "60 с", "120 с"])
+        timeSpan.selectItem(at: 1)
+        timeSpan.target = self
+        timeSpan.action = #selector(timeRange)
+        plot.setAccessibilityLabel("Синхронные графики телеметрии. Щёлкните для выбора времени. Стрелки перемещают курсор.")
+        plot.setContentHuggingPriority(.defaultLow, for: .vertical)
+        page("Телеметрия", "telemetry", [Dashboard.row([timeSpan,
+            button("Заморозить", #selector(freezePlot)), NSView()]), plot, recording])
+        details.isEditable = false
+        details.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        details.isVerticallyResizable = true
+        details.autoresizingMask = [.width]
+        details.setAccessibilityLabel("Журнал диагностики")
+        let scroller = NSScrollView()
+        scroller.hasVerticalScroller = true
+        scroller.documentView = details
+        scroller.setContentHuggingPriority(.defaultLow, for: .vertical)
+        search.placeholderString = "Поиск по событию, компоненту, сеансу"
+        search.sendsSearchStringImmediately = true
+        search.target = self
+        search.action = #selector(updateEvents)
+        eventSeverity.addItems(withTitles: ["Все события", "Ошибки"])
+        eventSeverity.target = self; eventSeverity.action = #selector(updateEvents)
+        page("Диагностика", "diagnostics", [Dashboard.row([search, eventSeverity,
+            button("Копировать", #selector(copyEvents))]), scroller,
+            Dashboard.row([button("Разрешения macOS", #selector(permission)), button("Проверка мыши", #selector(testMouse)),
+                           button("Только экран", #selector(useScreen)), button("Открыть JSONL", #selector(openLog)), NSView()])])
+        tabs.delegate = self
+        tabs.setContentHuggingPriority(.defaultLow, for: .vertical)
         let content = NSView()
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(stack)
         window.contentView = content
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                                     stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                                     stack.topAnchor.constraint(equalTo: content.topAnchor),
-                                     stack.bottomAnchor.constraint(equalTo: content.bottomAnchor)] +
-                                    strips.map { $0.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -32) })
+        stack([tabs, help, actions], in: content)
+        tabs.selectTabViewItem(at: max(0, min(3, settingsDefaults.integer(forKey: "workspaceTab"))))
+        tabView(tabs, didSelect: tabs.selectedTabViewItem)
         refreshDashboard(at: monotonic())
     }
 
     @objc private func openInputSettings(_ sender: NSButton) {
         settingsPanel.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.init("connection"), .init("calibration"), .init("safety"), .flexibleSpace, .init("settings")]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let options: [String: (String, String, Selector)] = [
+            "connection": ("Код Safari", "link", #selector(pairSafari)),
+            "calibration": ("Калибровка", "viewfinder", #selector(calibrate)),
+            "safety": ("Проверка мыши", "cursorarrow", #selector(testMouse)),
+            "settings": ("Настройки", "gearshape", #selector(toolbarSettings))
+        ]
+        guard let (title, symbol, action) = options[id.rawValue] else { return nil }
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.label = title
+        item.paletteLabel = title
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        item.target = self
+        item.action = action
+        return item
+    }
+
+    @objc private func toolbarSettings() {
+        settingsPanel.show(relativeTo: primary.bounds, of: primary, preferredEdge: .maxY)
+    }
+
+    func tabView(_ tabView: NSTabView, didSelect item: NSTabViewItem?) {
+        guard let item else { return }
+        let id = item.identifier as? String
+        if let index = tabs.tabViewItems.firstIndex(of: item) { settingsDefaults.set(index, forKey: "workspaceTab") }
+        if id == "overview" || id == "neural" {
+            let host = id == "overview" ? overviewHost : neuralHost
+            NSLayoutConstraint.deactivate(visualPins)
+            visual.removeFromSuperview()
+            preview.isHidden = id != "overview" || !showDiagnostic
+            visual.translatesAutoresizingMaskIntoConstraints = false
+            host.addSubview(visual)
+            visualPins = [visual.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+                          visual.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+                          visual.topAnchor.constraint(equalTo: host.topAnchor),
+                          visual.bottomAnchor.constraint(equalTo: host.bottomAnchor)]
+            NSLayoutConstraint.activate(visualPins)
+            visual.needsLayout = true
+        }
+        if id == "diagnostics" { updateEvents() }
+        if id == "telemetry", !plot.held { plot.samples = research; plot.events = events }
+    }
+
+    @objc private func toggleObservation(_ sender: NSButton) {
+        if observingModel {
+            halt(.paused, "Симуляция остановлена. Кадры и журнал доступны.")
+            sender.title = "Симуляция без мыши"
+            return
+        }
+        guard let brain, target != nil, mode != .running, mode != .countdown, testingPanel == nil else { return }
+        observingModel = true
+        let generation = stateID
+        let now = monotonic()
+        meter.restart(now: now, captured: capture.receivedCount())
+        setMode(.paused, "Симуляция без мыши. Управление выключено.")
+        sender.title = "Пауза симуляции"
+        neuralRunner.start(brain, generation: generation) { [weak self] output in
+            guard let self, self.observingModel, generation == self.stateID else { return }
+            let neural = NeuralSample(output)
+            self.latestNeural = neural
+            self.latestDiagnostic = DiagnosticLink(
+                perception: self.perceptionHistory.last { $0.frameID == neural.frameID }, neural: neural)
+            self.meter.neuralBatches = output.totalBatches
+            self.meter.simMs = output.totalSimMs
+            self.refreshGlow(output.reading, at: monotonic())
+        }
+    }
+
+    @objc private func resetCamera() { brainView.fit() }
+    @objc private func setCountdown() { settingsDefaults.set(countdown.indexOfSelectedItem, forKey: "controlCountdown") }
+    @objc private func timeRange(_ sender: NSPopUpButton) {
+        plot.duration = [15.0, 30.0, 60.0, 120.0][max(0, sender.indexOfSelectedItem)]
+    }
+    @objc private func freezePlot(_ sender: NSButton) {
+        plot.held.toggle()
+        sender.title = plot.held ? "Продолжить просмотр" : "Заморозить"
+    }
+    @objc private func copyEvents() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(details.string, forType: .string)
+    }
+    @objc private func updateEvents() {
+        let query = search.stringValue
+        details.string = events.reversed().compactMap { event in
+            if eventSeverity.indexOfSelectedItem == 1, event.severity != "Ошибка" { return nil }
+            let line = "\(event.date.formatted(date: .omitted, time: .standard))  \(event.severity) · \(event.subsystem) · \(event.session.uuidString)\n\(event.message)"
+            return query.isEmpty || line.localizedCaseInsensitiveContains(query) ? line : nil
+        }.joined(separator: "\n\n")
+    }
+
+    @objc private func toggleAuto() {
+        if autoRound.state != .on && pendingRound != nil { pause() }
+    }
+    @objc private func toggleEditor() {
+        preview.editingHUD = editHUD.state == .on
+        if preview.editingHUD {
+            halt(.paused,"Перетащите рамку или нижний правый угол. Снимите флажок «Править зоны» для выхода.")
+            tabs.selectTabViewItem(at: 0)
+            previewToggle.state = .on
+            togglePreview()
+        }
+        settingsPanel.close()
+    }
+    private func applyRegions(_ regions: [[Float]]) {
+        regionRevision += 1
+        preview.regions = regions
+        preview.needsDisplay = true
+        settingsDefaults.set(try? JSONEncoder().encode(regions), forKey: "hudRegions")
+        if let vision { visionQueue.async { vision.setHUD(regions) } }
+    }
+    @objc private func restoreHUD() { applyRegions(defaultRegions) }
+    @objc private func overlayLayer(_ sender: NSButton) {
+        if sender.state == .on { preview.layers.insert(sender.tag) } else { preview.layers.remove(sender.tag) }
+        settingsDefaults.set(sender.state == .off, forKey:"hideLayer\(sender.tag)")
+        preview.needsDisplay = true
+    }
+    @objc private func primaryAction() {
+        if pendingRound != nil { pause(); return }
+        if preview.editingHUD { editHUD.state = .off; toggleEditor(); return }
+        if captureError, let target, !needsRecalibration { restartCapture(target); return }
+        if mode == .countdown || (mode == .running && !armed) {
+            halt(.paused, "Запуск отменён. Автоуправление выключено."); return
+        }
+        if mode == .running { pause(); return }
+        if !mouseReady { permission(); return }
+        if !mouseTested { testMouse(); return }
+        if target == nil || needsRecalibration { calibrate(); return }
+        if let feed, !feed.transport().connected { pairSafari(); return }
+        if !calibrated, feed == nil {
+            help.stringValue = "Отметьте голову в предпросмотре или подключите код Safari."
+            previewToggle.state = .on
+            togglePreview()
+            return
+        }
+        resume()
     }
 
     private func disconnectFeed() {
@@ -434,8 +724,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func pairSafari() {
-        guard target != nil, calibrated, testingPanel == nil, !checkingDisplay else {
-            help.stringValue = "Сначала откалибруйте поле Safari и отметьте голову змеи."
+        guard testingPanel == nil, !checkingDisplay else {
             return
         }
         halt(.paused, "Подготовка подключения Safari…")
@@ -470,13 +759,24 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func setMode(_ new: Mode, _ reason: String) {
-        let changed = mode != new || help.stringValue != reason
+        let changed = mode != new || status.toolTip != reason
         mode = new
         status.stringValue = new.rawValue
+        status.toolTip = reason
         brainView.setPhase(new.rawValue)
-        help.stringValue = reason
+        help.stringValue = reason.components(separatedBy: " [").first ?? reason
+        help.toolTip = reason
         status.textColor = new == .running ? .systemMint : new == .failure ? .systemOrange : .labelColor
-        if changed { logTelemetry(at: monotonic(), reason: reason) }
+        if changed {
+            let failed = new == .failure || reason.contains("отменён") || reason.contains("перекрыта")
+            let subsystem = reason.contains("Safari") || reason.contains("[window") || reason.contains("[geometry")
+                ? "Safari / окно" : "Управление"
+            events.append(WorkspaceEvent(time: monotonic(), session: sessionID, subsystem: subsystem,
+                         severity: failed ? "Ошибка" : "Состояние", message: reason))
+            if events.count > 500 { events.removeFirst(50) }
+            if tabs.selectedTabViewItem?.identifier as? String == "diagnostics" { updateEvents() }
+            logTelemetry(at: monotonic(), reason: reason)
+        }
     }
 
     private func connectMouse() {
@@ -505,16 +805,21 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         case "disconnect":
             mouseReady = false
-            if mode == .running || mode == .countdown { halt(.failure, "Контроллер мыши отключился.") }
+            if pendingRound != nil || mode == .running || mode == .countdown { halt(.failure, "Контроллер мыши отключился.") }
         case "armed":
             guard notice.token == token, token != nil else { return }
             armed = true
             mouseCommands = 0
             cursorVerified = false
             if testingPanel != nil {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in self?.sendMouseTest() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in if self?.token == notice.token { self?.sendMouseTest() } }
             }
+        case "clicked":
+            guard let round = pendingRound, round.sent, notice.token == round.token else { return }
+            pendingRound?.acknowledged = true
+            setMode(.ended, "Нажатие отправлено. Ждём игрока и метки Safari.")
         case "command":
+            guard notice.token == token, token != nil else { return }
             if testingPanel != nil { testPointer = testPointer || notice.cursorVerified }
             if mode == .running, token != nil, notice.token == token {
                 mouseCommands = notice.commands
@@ -534,6 +839,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 cursorVerified = cursorVerified || notice.cursorVerified
             }
         case "paused":
+            guard let key = notice.token, key == token || key == pendingRound?.token else { return }
+            if pendingRound != nil { halt(.paused, notice.detail); return }
             if testingPanel != nil {
                 finishMouseTest(notice.detail)
             } else if mode == .running || mode == .countdown {
@@ -541,14 +848,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 halt(.paused, notice.detail)
             }
         case "pause":
-            if testingPanel == nil { pause() }
+            if testingPanel == nil { pause() } else { finishMouseTest("Проверка отменена.") }
         case "stop":
             if testingPanel == nil, !mouseTested, testPhase == 1, testDown, testUp {
                 mouseTested = true
                 storeSafetyReceipt()
                 setMode(.ready, "Аварийная горячая клавиша и отпускание мыши проверены.")
                 logger.notice("Safety gate verified for this build")
-            } else if testingPanel == nil { stop() }
+            } else if testingPanel == nil { stop() } else { finishMouseTest("Аварийная остановка.") }
         case "resume": if testingPanel == nil { resume() }
         case "quit": quit()
         case "corner1": if mode == .calibration, let point = notice.point { setCorner(point, first: true) }
@@ -579,7 +886,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for item in candidates {
                 safari.addItem(withTitle: item.title.isEmpty ? "Safari · окно \(item.id)" : String(item.title.prefix(55)))
             }
-            if let index = candidates.firstIndex(where: { $0.id == previous }) { safari.selectItem(at: index) }
+            if let index = candidates.firstIndex(where: { $0.id == previous }) {
+                safari.selectItem(at: index)
+            } else if let index = candidates.firstIndex(where: { $0.title.localizedCaseInsensitiveContains("slither") }) {
+                safari.selectItem(at: index)
+            }
         }
     }
 
@@ -624,7 +935,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func calibrate() {
-        guard brain != nil else { return }
+        guard brain != nil, testingPanel == nil else { return }
+        if pendingRound != nil || mode == .running || mode == .countdown { pause() }
         guard CGPreflightScreenCaptureAccess() else { permission(); return }
         guard mouseListening else { permission(); return }
         refreshWindows()
@@ -634,11 +946,19 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let selection = candidates[safari.indexOfSelectedItem].id
         clearCalibration("В Safari наведите курсор внутрь верхнего левого угла игры и нажмите Ctrl+Option+1. Для нижнего правого угла нажмите Ctrl+Option+2.")
         calibrationWindow = selection
+        if let row = candidates.first(where: { $0.id == selection }) {
+            NSRunningApplication(processIdentifier: row.pid)?.activate()
+            row.raise()
+        }
         setMode(.calibration, help.stringValue)
     }
 
     private func clearCalibration(_ message: String) {
-        disconnectFeed()
+        recoveryID = UUID()
+        rebinding = false
+        captureError = false
+        validFrames = 0
+        lastHighConfidence = 0
         halt(.ready, message)
         capture.stop()
         score.clear()
@@ -664,8 +984,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let calibrationWindow, let selected = candidates.first(where: { $0.id == calibrationWindow }),
               let settings else { return }
         guard WindowSnapshot.foregroundPID() == selected.pid,
-              let active = WindowSnapshot.list().first(where: { $0.pid == selected.pid && $0.usableWindow }),
-              active.id == selected.id, active.bounds.contains(point) else {
+              let active = WindowSnapshot.list().first(where: { $0.id == selected.id && $0.pid == selected.pid }),
+              active.usableWindow, active.bounds.contains(point) else {
             help.stringValue = "Укажите угол внутри выбранного активного окна Safari."
             return
         }
@@ -683,19 +1003,17 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         self.target = target
+        referenceTarget = target
         preview.inset = CGPoint(x: target.inset / crop.width, y: target.inset / crop.height)
         previewToggle.state = .on
         togglePreview()
-        help.stringValue = "Начните партию вручную. Наведите курсор на цвет головы рядом с глазами и нажмите Ctrl+Option+3. Можно также щёлкнуть в предпросмотре."
-        Task {
-            do { try await capture.start(target) }
-            catch is CancellationError {}
-            catch { halt(.failure, error.localizedDescription) }
-        }
+        self.calibrationWindow = nil
+        setMode(.ready, feed == nil ? "Подключите «Код Safari» или выберите голову в предпросмотре." : "Начните партию в Safari. Ожидаем обе метки.")
+        restartCapture(target)
     }
 
     private func sampleHead(_ point: CGPoint, _ frame: CapturedFrame) {
-        guard mode != .running, mode != .countdown, let vision, target != nil,
+        guard feed == nil, mode != .running, mode != .countdown, let vision, target != nil,
               monotonic() - frame.time <= 1.0 else { return }
         let calibrationState = stateID
         visionQueue.async { [weak self] in
@@ -721,7 +1039,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func togglePreview() {
-        preview.isHidden = !showDiagnostic
+        preview.isHidden = !showDiagnostic || tabs.selectedTabViewItem?.identifier as? String != "overview"
+        settingsDefaults.set(showDiagnostic, forKey: "workspacePreview")
         if !showDiagnostic { previewCopyMs = nil }
         visual.needsLayout = true
     }
@@ -790,22 +1109,27 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let round = sessionID
         let targetID = target?.id
         let crop = target?.crop
+        let revision = regionRevision
+        let generation = stateID
+        let scoreArea = preview.regions.count >= 4 ? preview.regions[3].map { CGFloat($0) } : []
+        let region = scoreArea.isEmpty ? HUDRecognition.scoreRegion :
+            CGRect(x: scoreArea[0], y: scoreArea[1], width: scoreArea[2], height: scoreArea[3])
         Task { [weak self] in
             guard let self else { return }
-            let (hud, menu) = await self.capture.hudImages(center: center)
+            let (hud, menu) = await self.capture.hudImages(center: center, scoreRegion: region)
             self.ocrQueue.async {
                 let reading = HUDRecognition.interpret(score: HUDRecognition.readText(hud), center: HUDRecognition.readText(menu))
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.scoreBusy = false
-                    guard !self.terminating, self.sessionID == round, self.target?.id == targetID, self.target?.crop == crop,
+                    guard !self.terminating, self.sessionID == round, self.regionRevision == revision, self.stateID == generation, self.target?.id == targetID, self.target?.crop == crop,
                           monotonic() - now < 1.8 else { return }
                     let best = self.score.best
                     let changed = self.score.ingest(reading, at: now)
                     if self.score.best != best { self.settingsDefaults.set(self.score.best, forKey: "bestLength") }
-                    if changed, self.score.screen == .ended {
+                    if changed, self.score.screen == .ended, self.pendingRound == nil, self.feed?.read().world == nil {
                         self.halt(.ended, "Игра окончена. Начните новую партию в Safari и подтвердите запуск.")
-                    } else if changed, self.score.screen == .menu, [.running, .countdown].contains(self.mode) {
+                    } else if changed, self.score.screen == .menu, self.feed?.read().world == nil, [.running, .countdown].contains(self.mode) {
                         self.halt(.paused, "Открыто меню игры. Для запуска вернитесь в игру.")
                     }
                 }
@@ -814,15 +1138,76 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func refreshDashboard(at now: Double) {
-        if let feed {
-            let state = feed.read()
-            sourceStatus.stringValue = "Safari · " + state.status
-            let status = state.world == nil ? state.status : (tracking ? "Подключено" : "Проверьте поле и голову")
-            let title = "Droslither · Safari · " + status
-            if window.title != title { window.title = title }
+        let world = feed?.read()
+        let transport = feed?.transport()
+        let freshCapture = capture.frame().map { now - $0.time < 0.25 } ?? false
+        let freshPose = tracking && now - lastHighConfidence < 0.15
+        let map = target != nil && !needsRecalibration && !rebinding
+        let source = world == nil ? "Экран" : "Safari"
+        let socket = transport.map { $0.connected ? "Браузер подключён" :
+            $0.listening ? "Порт открыт, ждём вкладку" : "Порт не готов" } ?? "WebSocket не нужен"
+        let worldState = world.map { $0.world.map { "данные \(Int(max(0, now - $0.time)*1000)) мс" } ?? $0.status } ?? "по кадрам"
+        let modelState = brain == nil ? "не готова" : (mode == .running || observingModel) && latestNeural.map({ now - $0.time < 0.25 }) == true
+            ? "вычисляется" : "ожидание"
+        let control = mode == .countdown ? status.stringValue : mode == .running
+            ? (armed ? (cursorVerified ? "управляет" : "разрешено, курсор не подтверждён") : "ждём подтверждения") : "выключено"
+        let visible = target.flatMap { t in WindowSnapshot.list().first { $0.id == t.id && $0.pid == t.pid } }
+        let correctWindow = target.map { t in visible.map { w in w.bounds == t.window && (t.title.isEmpty || w.title.isEmpty || t.title == w.title) } ?? false } ?? false
+        let verified = freshPose && (world == nil || world?.world != nil)
+        let waiting = world?.status == "Игрок не найден" || world?.dead == true
+        sourceStatus.stringValue = source + " · " + worldState
+        readiness.show([
+            transport == nil ? ("экран",.off) : transport?.connected == true ?
+                (world?.world != nil ? ("данные",.good) : waiting ? ("ждём раунд",.wait) : ("нет данных",.wait)) :
+                (transport?.listening == true ? ("ждём связь",.wait) : ("нет порта",.blocked)),
+            freshCapture ? ("кадр",.good) : (captureError ? "ошибка" : target == nil ? "нет" : "ждём кадр",captureError ? .blocked : .wait),
+            map ? ("задана",.good) : (needsRecalibration ? "размер" : rebinding ? "обновление" : "нет",.wait),
+            verified ? ("курс",.good) : (waiting ? "нет" : poseIssue != nil ? "метки?" : "ожидание",.wait),
+            correctWindow ? ("найдено",.good) : (target == nil ? "выберите" : visible == nil ? "скрыто" : "изменено",.wait),
+            (brain == nil ? "загрузка" : modelState == "вычисляется" ? "работа" : "готова", brain == nil ? .wait : .good),
+            !mouseReady ? ("доступ",.blocked) : mouseTested ? ("готова",.good) : ("нужен тест",.wait),
+            pendingRound != nil ? ("повтор",.wait) : armed && mode == .running ? (cursorVerified ? "идёт" : "старт",cursorVerified ? .good : .wait) :
+                (mode == .countdown ? "старт" : "выкл.",mode == .countdown ? .wait : .off)
+        ])
+        readiness.toolTip = [socket,worldState,control,poseIssue?.components(separatedBy: " [").first].compactMap{$0}.joined(separator: " · ")
+        observeButton?.title = observingModel ? "Пауза симуляции" : "Симуляция без мыши"
+        observeButton?.isEnabled = brain != nil && target != nil && mode != .running && mode != .countdown && pendingRound == nil
+        if pendingRound != nil || mode == .countdown || (mode == .running && !armed) { primary.title = "Отменить запуск" }
+        else if mode == .running { primary.title = "Приостановить" }
+        else if preview.editingHUD { primary.title = "Готово" }
+        else if captureError && map { primary.title = "Повторить захват" }
+        else if brain == nil { primary.title = "Модель недоступна" }
+        else if !mouseReady { primary.title = "Разрешения macOS" }
+        else if !mouseTested { primary.title = testPhase == 1 ? "Нажмите ⌃⌥S" : "Проверить мышь" }
+        else if !map { primary.title = rebinding ? "Захват обновляется" : "Калибровать" }
+        else if transport?.connected == false { primary.title = "Подключить Safari" }
+        else if world != nil && world?.world == nil { primary.title = waiting ? "Ожидание партии" : worldState }
+        else if !calibrated && world == nil { primary.title = "Отметить голову" }
+        else { primary.title = startedParty == nil || mode == .ended ? "Начать управление" : "Возобновить" }
+        if mode == .ready, map, let world {
+            if world.world == nil { help.stringValue = world.status + (waiting ? " · Начните партию в Safari." : "") }
+            else if let issue = poseIssue { help.stringValue = issue.components(separatedBy:" [").first ?? issue }
+            else if verified { help.stringValue = mouseTested ? "Вкладка и курс подтверждены. Можно начинать." : "Вкладка подтверждена. Проверьте мышь." }
         }
+        primary.isEnabled = brain != nil && !rebinding && testingPanel == nil &&
+            !(testPhase == 1 && !mouseTested) && !(map && mouseTested && !captureError && transport?.connected == true && world?.world == nil && pendingRound == nil && mode != .countdown && !preview.editingHUD && mode != .running)
         let score = scoreSnapshot(at: now)
         let runtime = meter.rates
+        let sample = ResearchSample(time: now, values: [
+            score.length.map(Double.init),
+            latestPerception.flatMap { now - $0.frameTime < 0.25 ?
+                $0.obstacles.map { Double($0.distanceBodyWidths) }.min() : nil },
+            latestNeural.flatMap { now - $0.time < 0.25 ? Double($0.steeringOutputHz[1] - $0.steeringOutputHz[0]) : nil },
+            latestNeural.flatMap { now - $0.time < 0.25 ? Double($0.steering) : nil },
+            latestMouseConfirmation.flatMap { now - $0.confirmedAt < 0.33 ? $0.frameToCursorConfirmationMs : nil },
+            world?.world.map { max(0, now - $0.time) * 1000 }
+        ], engaged: armed && cursorVerified, worldFresh: world.map { $0.world != nil })
+        research.append(sample)
+        if research.count > 2400 { research.removeFirst(80) }
+        if tabs.selectedTabViewItem?.identifier as? String == "telemetry", !plot.held {
+            plot.samples = research
+            plot.events = events
+        }
         let latency = latestMouseConfirmation.flatMap { now - $0.confirmedAt < 1.5 ? $0.frameToCursorConfirmationMs : nil }
         let seconds = score.durationSeconds.map { Int(max(0, $0)) }
         let duration = seconds.map { String(format: "%02d:%02d", $0 / 60, $0 % 60) }
@@ -838,7 +1223,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if recordingStatus.stringValue != recordingDetail { recordingStatus.stringValue = recordingDetail }
         recordingStatus.textColor = failure == nil ? .secondaryLabelColor : .systemOrange
         recordingStatus.toolTip = failure
-        let neuralLive = mode == .running && (latestNeural.map { now - $0.time < 0.25 } ?? false)
+        let neuralLive = (mode == .running || observingModel) && (latestNeural.map { now - $0.time < 0.25 } ?? false)
         let model = checkingDisplay ? "Проверка 3D" : mode == .loading ? "Загрузка" : neuralLive ? "Вычисляется"
             : latestNeural != nil ? "Пауза · снимок" : "Ожидание"
         let automatic = armed && mode == .running ? "Активно" : mode == .countdown ? status.stringValue
@@ -859,7 +1244,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func logTelemetry(at now: Double, reason: String? = nil, event: String? = nil) {
         guard let telemetry else { return }
         let diagnostic = latestDiagnostic.flatMap { trace in
-            mode == .running && now - trace.neural.time < 0.25 ? trace : nil
+            (mode == .running || observingModel) && now - trace.neural.time < 0.25 ? trace : nil
         }
         let percept = diagnostic == nil
             ? latestPerception.flatMap { now - $0.frameTime < 0.25 ? $0 : nil } : diagnostic?.perception
@@ -916,7 +1301,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         visionQueue.async { vision.reset() }
     }
 
-    private func requestPlay(newParty: Bool) {
+    private func requestPlay(newParty: Bool, continuation: Bool = false) {
+        guard (pendingRound != nil) == continuation, !preview.editingHUD else { return }
+        if let feed, feed.read().world == nil {
+            if continuation { halt(.paused, "Данные новой партии потеряны.") }
+            else { help.stringValue = feed.read().status }
+            return
+        }
         guard ![.running, .countdown, .loading].contains(mode), !checkingDisplay, testingPanel == nil, brain != nil else { return }
         guard mouseReady else {
             logger.notice("Play request blocked: missing mouse permission")
@@ -927,14 +1318,15 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             logger.notice("Play request blocked: safety test pending")
             return
         }
-        guard target != nil, calibrated, !needsRecalibration else {
+        guard target != nil, (calibrated || feed?.read().world?.value.proof != nil), !needsRecalibration else {
             help.stringValue = "Откалибруйте область игры и отметьте голову змеи в предпросмотре."
             logger.notice("Play request blocked: calibration incomplete")
             return
         }
-        if let feed, feed.read().world == nil {
-            help.stringValue = "Нет свежих данных Safari. Подключите вкладку или выберите «Только экран»."
-            return
+        if rebinding { help.stringValue = "Ожидаем возобновления захвата."; return }
+        if observingModel {
+            observingModel = false
+            if let brain { neuralRunner.stop(brain) }
         }
         if newParty {
             startedParty = nil
@@ -945,16 +1337,27 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             latestNeural = nil
         }
         allowRestart = false
-        validFrames = 0
         armedPlayer = feed?.read().world?.value.player
         manuallyInterrupted = false
-        startAt = monotonic() + 4.0
+        validFrames = 0
+        latestObserved = nil
+        poseIssue = nil
+        let delay = settingsDefaults.object(forKey: "controlCountdown") as? Int ?? 0
+        startAt = monotonic() + Double(delay)
+        activationDeadline = startAt + 2.0
+        lastRaise = 0
         stateID = UUID()
-        setMode(.countdown, "Переключитесь в выбранное окно Safari и оставьте игру на переднем плане.")
+        if !continuation, let target, WindowSnapshot.foregroundPID() != target.pid {
+            NSRunningApplication(processIdentifier: target.pid)?.activate()
+        }
+        setMode(.countdown, "Подготовка управления. Нажмите «Отменить» или Ctrl+Option+S для отмены.")
     }
 
     private func halt(_ state: Mode, _ reason: String) {
+        pendingRound = nil
+        activeProof = nil
         stateID = UUID()
+        observingModel = false
         checkingDisplay = false
         latestObserved = nil
         armed = false
@@ -971,24 +1374,151 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         logger.notice("Session: \(state.rawValue, privacy: .public). \(reason, privacy: .public)")
     }
 
+    private var armDeadline = 0.0
+
+    private func reconcileWindow() {
+        guard let old = target, !needsRecalibration, !rebinding,
+              let actual = WindowSnapshot.list().first(where: { $0.id == old.id && $0.pid == old.pid }),
+              actual.bounds != old.window else { return }
+        guard let moved = (referenceTarget ?? old).translated(to: actual) else {
+            needsRecalibration = true
+            capture.stop()
+            halt(.paused, "Изменился размер или дисплей окна. Укажите углы заново. [geometry expected=\(old.window) actual=\(actual.bounds)]")
+            return
+        }
+        halt(.paused, "Окно перемещено. Область перенесена. Подтвердите новый запуск.")
+        validFrames = 0
+        lastHighConfidence = 0
+        tracking = false
+        latestObserved = nil
+        target = moved
+        preview.inset = CGPoint(x:moved.inset / moved.crop.width,y:moved.inset / moved.crop.height)
+        restartCapture(moved)
+    }
+
+    private func restartCapture(_ moved: Target) {
+        captureError = false
+        capture.stop()
+        let id = UUID()
+        recoveryID = id
+        rebinding = true
+        Task {
+            guard recoveryID == id, target == moved else { return }
+            defer { if recoveryID == id { rebinding = false } }
+            do { try await capture.start(moved) }
+            catch is CancellationError {}
+            catch { if recoveryID == id && target == moved { captureError = true; halt(.failure, "Не удалось захватить окно. Повторите захват. [\(error.localizedDescription)]") } }
+        }
+    }
+
+    private func armController(_ target: Target, brain: Brain, player: Int?, now: Double) {
+        let key = UUID()
+        armedPlayer = player
+        activeProof = feed?.read().world?.value.proof
+        let previous = pendingRound?.token
+        pendingRound = nil
+        token = key
+        armed = false
+        recentMotor.removeAll(keepingCapacity: true)
+        latestMouseConfirmation = nil
+        latestDiagnostic = nil
+        confirmedDiagnostic = nil
+        observationHistory.removeAll(keepingCapacity: true)
+        meter.restart(now: now, captured: capture.receivedCount())
+        guard mouse?.send(MousePacket(kind: "arm", token: key, target: target, continuation: previous)) == true else {
+            halt(.failure, "Модуль мыши не принял запрос. Проверьте разрешения.")
+            return
+        }
+        armDeadline = now + 0.5
+        startedParty = startedParty ?? now
+        setMode(.running, "Ожидаю подтверждение курсора · Ctrl+Option+S — аварийная остановка")
+        neuralRunner.publish(latestObserved, render: renderBrain)
+        neuralRunner.start(brain, generation: stateID) { [weak self] in self?.applyNeural($0) }
+    }
+
+    private func finishRound(at now: Double) {
+        guard mode == .running, armed, autoRound.state == .on, let token, let activeProof,
+              let reply = feed?.continuation(), reply.0 == "dead", reply.2 == activeProof,
+              let target, target.active(), mouse?.send(MousePacket(kind:"hold", token:token,time:now)) == true else {
+            halt(.ended,"Партия завершена. Запустите новую партию в Safari."); return
+        }
+        pendingRound = RoundContinuation(token: token, proof: activeProof, now: now)
+        stateID = UUID()
+        self.token = nil
+        armed = false
+        cursorVerified = false
+        previousAim = nil
+        previousAimTime = nil
+        latestObserved = nil
+        tracking = false
+        validFrames = 0
+        if let brain { neuralRunner.stop(brain) }
+        setMode(.ended, "Партия завершена. Мышь отпущена. Проверяем кнопку повтора.")
+    }
+
+    // Keep the same physical-input veto alive from death through the next arm.
+    private func waitForRound(_ now: Double) -> Bool {
+        guard var round = pendingRound else { return false }
+        guard autoRound.state == .on, now < round.deadline, let target,
+              let reply = feed?.continuation(), reply.2 == round.proof,
+              target.active(), mouse?.send(MousePacket(kind:"hold",token:round.token,time:now)) == true else {
+            halt(.paused,"Автоповтор отменён. Проверьте окно, связь и кнопку повтора."); return true
+        }
+        if reply.0 == "live" {
+            guard round.sent, round.acknowledged, feed?.read().world != nil else {
+                halt(.paused,"Новая партия не подтверждена. Запустите управление вручную."); return true
+            }
+            if mode == .ended { requestPlay(newParty:true, continuation:true) }
+            return false
+        }
+        guard mode == .ended, reply.0 == "idle" || reply.0 == "dead" else {
+            halt(.paused,"Вкладка или данные игры недоступны. Автоповтор отменён."); return true
+        }
+        if !round.sent, let frame = capture.frame() {
+            let point = round.confirm(reply.3, frame: frame, target: target, now: now, sentAt: reply.1)
+            pendingRound = round
+            if let point {
+                guard target.active(at:point), mouse?.send(MousePacket(kind:"restart",token:round.token,
+                    point:point,time:min(frame.time,reply.1))) == true else {
+                    halt(.paused,"Повтор отменён. Кнопка недоступна."); return true
+                }
+                setMode(.ended,"Кнопка повтора проверена. Ждём ответ мыши.")
+            }
+        }
+        return true
+    }
+
     private func tick() {
         if terminating || testingPanel != nil { return }
         let now = monotonic()
-        meter.sample(now: now, captured: capture.receivedCount(), running: mode == .running)
+        meter.sample(now: now, captured: capture.receivedCount(), running: mode == .running || observingModel)
         scheduleHUD(at: now)
         if now - lastDashboard >= 0.125 {
             lastDashboard = now
             refreshDashboard(at: now)
         }
         logTelemetry(at: now)
+        if now - lastGeometryCheck >= 0.25 {
+            lastGeometryCheck = now
+            reconcileWindow()
+        }
+        if waitForRound(now) { return }
         let channel = feed?.read()
         if let channel, mode == .running || mode == .countdown {
-            guard let snapshot = channel.world else {
-                halt(channel.dead ? .ended : .paused, "Safari · " + channel.status + ". Подтвердите запуск вручную.")
+            if let snapshot = channel.world {
+                if mode == .running, activeProof != snapshot.value.proof {
+                    halt(.paused,"Источник Safari изменился. Подтвердите подключение."); return
+                }
+                if let armedPlayer, armedPlayer != snapshot.value.player {
+                    halt(.ended, "В Safari сменилась партия. Подтвердите запуск.")
+                    return
+                }
+                if mode == .countdown { armedPlayer = snapshot.value.player }
+            } else if channel.dead && mode == .running {
+                finishRound(at: now)
                 return
-            }
-            if let armedPlayer, armedPlayer != snapshot.value.player {
-                halt(.ended, "В Safari сменилась партия. Подтвердите запуск.")
+            } else if mode == .running || channel.dead || now >= activationDeadline {
+                halt(channel.dead ? .ended : .paused, "Safari · " + channel.status + ". Подтвердите запуск вручную.")
                 return
             }
         }
@@ -998,60 +1528,50 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 status.stringValue = "Старт через \(remaining) с"
             } else {
                 guard let target, let brain else { halt(.paused, "Старт отменён. Область захвата отсутствует."); return }
-                if let problem = target.inactiveReason() {
-                    halt(.paused, "Старт отменён. " + problem)
-                    return
+                let problem = target.inactiveReason()
+                if problem != nil, pendingRound == nil, now - lastRaise > 0.5 {
+                    lastRaise = now
+                    WindowSnapshot.list().first { $0.id == target.id && $0.pid == target.pid }?.raise()
                 }
                 let age = now - lastHighConfidence
-                guard validFrames >= 3, age < 0.10, latestObserved?.scene.tracked == false else {
-                    logger.notice("Start vision gate, frames=\(self.validFrames), age=\(age)")
-                    halt(.paused, "Старт отменён. Нужны три свежих кадра с уверенно распознанной головой.")
+                let readyPose = validFrames >= 3 && age < 0.10 && latestObserved?.scene.tracked == false
+                    && latestObserved?.generation == stateID
+                if now >= activationDeadline, problem != nil || !readyPose || rebinding {
+                    let fresh = capture.frame().map { now - $0.time < 0.16 } == true
+                    if !fresh { captureError = true }
+                    let missing = !fresh ? "Нет свежего кадра. Повторите захват." :
+                        poseIssue ?? (channel == nil ? "Не видна голова. Отметьте её в предпросмотре." : "Ждём стабильные данные Safari.")
+                    halt(.paused, "Старт отменён. " + (problem ?? missing) + " [pose frames=\(validFrames) age=\(age)]")
                     return
                 }
-                let key = UUID()
-                armedPlayer = channel?.world?.value.player
-                token = key
-                armed = false
-                recentMotor.removeAll(keepingCapacity: true)
-                latestMouseConfirmation = nil
-                latestDiagnostic = nil
-                confirmedDiagnostic = nil
-                observationHistory.removeAll(keepingCapacity: true)
-                meter.restart(now: now, captured: capture.receivedCount())
-                mouse?.send(MousePacket(kind: "arm", token: key, target: target))
-                startedParty = startedParty ?? now
-                setMode(.running, "Ожидаю подтверждение курсора · Ctrl+Option+S — аварийная остановка")
-                neuralRunner.publish(latestObserved, render: showBrain)
-                neuralRunner.start(brain, generation: stateID) { [weak self] in self?.applyNeural($0) }
+                if problem == nil, readyPose, !rebinding, channel == nil || channel?.world != nil {
+                    armController(target, brain: brain, player: channel?.world?.value.player, now: now)
+                }
             }
         }
         if mode == .running {
-            if now - lastGeometryCheck >= 1.0 / 30, let current = target {
-                lastGeometryCheck = now
-                if let actual = WindowSnapshot.list().first(where: { $0.id == current.id }),
-                   actual.bounds != current.window {
-                    needsRecalibration = true
-                    capture.stop()
-                    halt(.paused, "Окно переместилось или изменило размер. Повторите калибровку области.")
-                    return
-                }
+            if !armed, now > armDeadline {
+                halt(.paused, "Модуль мыши не подтвердил запуск. Проверьте разрешения и окно.")
+                return
             }
             if now - lastHighConfidence > 0.25 {
                 halt(.paused, "Потерян кадр или голова змеи. Проверьте предпросмотр."); return
             }
         }
         if let channel, channel.world == nil {
-            if preview.image != nil { preview.needsDisplay = true }
+            if tracking || latestObserved != nil { neuralRunner.publish(nil, render: renderBrain) }
+            if showDiagnostic, !previewBusy, let frame = capture.frame(), frame.time > lastSeenTimestamp + 0.1 {
+                previewBusy = true; lastSeenTimestamp = frame.time
+                queuePreview(frame,nil,stateID)
+            }
             tracking = false
             validFrames = 0
             latestObserved = nil
             preview.reading = nil
-            preview.image = nil
             return
         }
-        guard !busy, target != nil, brain != nil, let vision, let frame = capture.frame(),
-              frame.time != lastSample, now - frame.time < 0.16,
-              mode == .running || mode == .countdown || mode == .paused || showDiagnostic else { return }
+        guard !busy, !rebinding, !needsRecalibration, target != nil, brain != nil, let vision, let frame = capture.frame(),
+              frame.time != lastSample, now - frame.time < 0.16 else { return }
         lastSample = frame.time
         busy = true
         let generation = stateID
@@ -1090,7 +1610,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.previewBusy = false
-                guard self.stateID == generation, self.showDiagnostic, let image, let scene else { return }
+                guard self.stateID == generation, self.showDiagnostic, let image else { return }
                 self.preview.image = image
                 self.previewCopyMs = elapsed
                 self.preview.renderedFrame = frame
@@ -1106,11 +1626,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func refreshPerception(_ frame: CapturedFrame, _ scene: VisionReading?,
                                    visionStart: Double, visionReady: Double) {
         meter.perceptionFrames += 1
+        poseIssue = scene?.rejection
         guard let scene else {
             validFrames = 0
             tracking = false
             latestObserved = nil
-            if mode == .running { neuralRunner.publish(nil, render: showBrain) }
+            if mode == .running || observingModel { neuralRunner.publish(nil, render: renderBrain) }
             return
         }
         screenHint = scene.menu && !((score.screen == .active) && monotonic() - score.lastRead < 1)
@@ -1125,14 +1646,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             validFrames = 0
             latestObserved = nil
-            if mode == .running { neuralRunner.publish(nil, render: showBrain) }
+            if mode == .running || observingModel { neuralRunner.publish(nil, render: renderBrain) }
             if mode == .running && (scene.menu || monotonic() - lastHighConfidence > 0.125) {
                 halt(.paused, scene.menu ? "Открыто меню игры." : "Голова потеряна. Проверьте игру и подтвердите продолжение.")
             }
         }
         if tracking {
             latestObserved = ObservedFrame(frame: frame, scene: scene, generation: stateID)
-            if mode == .running { neuralRunner.publish(latestObserved, render: showBrain) }
+            if mode == .running || observingModel { neuralRunner.publish(latestObserved, render: renderBrain) }
         }
         let world = scene.world
         let valuable = world.food.filter(\.valuable).count
@@ -1161,7 +1682,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let now = monotonic()
         let latencyMs = (now - frame.time) * 1000
         if let feed {
-            guard let snapshot = feed.read().world, snapshot.value.player == armedPlayer,
+            guard let snapshot = feed.read().world, snapshot.value.proof == activeProof, snapshot.value.player == armedPlayer,
                   scene.worldTime != nil else { return }
         }
         guard latencyMs < 135, now - scene.inputTime < 0.135, latestObserved?.scene.head != nil else { return }
@@ -1204,18 +1725,22 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             halt(.paused, "Команда вышла за безопасную область или нейронный сигнал потерян.")
             return
         }
-        if showBrain, !reading.glow.isEmpty {
+        refreshGlow(reading, at: now)
+        latestDiagnostic = diagnostic
+        if diagnostic.motor != nil {
+            observationHistory.append(diagnostic)
+            if observationHistory.count > 24 { observationHistory.removeFirst() }
+        }
+    }
+
+    private func refreshGlow(_ reading: BrainReading, at now: Double) {
+        if renderBrain, !reading.glow.isEmpty {
             let start = monotonic()
             let span = runtimeSignposts.beginInterval("Brain view")
             brainView.update(reading.glow, elapsed: lastGlow > 0 ? now - lastGlow : 0)
             runtimeSignposts.endInterval("Brain view", span)
             brainDrawMs = (monotonic() - start) * 1000
             lastGlow = now
-        }
-        latestDiagnostic = diagnostic
-        if diagnostic.motor != nil {
-            observationHistory.append(diagnostic)
-            if observationHistory.count > 24 { observationHistory.removeFirst() }
         }
     }
 
@@ -1256,9 +1781,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
         panel.collectionBehavior = [.moveToActiveSpace]
-        panel.level = .normal
+        settingsPanel.close()
+        modelPanel.close()
+        panel.level = .floating
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
         let surface = MouseTestView()
-        surface.event = { [weak self] event in
+        surface.event = { [weak self, weak panel] event in
+            guard let panel, self?.testingPanel === panel else { return }
             if event == "down" { self?.testDown = true }
             if event == "up" { self?.testUp = true }
         }
@@ -1267,31 +1797,43 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         testingPanel = panel
+        testFinishing = false
         testDown = false; testUp = false; testPointer = false; testPhase = 0
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-            guard let self, let panel = self.testingPanel,
-                  let row = WindowSnapshot.list().first(where: { $0.id == CGWindowID(panel.windowNumber) }),
-                  let safe = Target.make(window: row, crop: row.bounds.insetBy(dx: 35, dy: 41), inset: 15)
-            else { self?.finishMouseTest("Тестовое окно перекрыто."); return }
+        prepareTest(panel, deadline:monotonic()+1.6)
+    }
+
+    private func prepareTest(_ panel: NSPanel, deadline: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self,weak panel] in
+            guard let self, let panel, self.testingPanel === panel, !self.testFinishing, self.token == nil else { return }
+            let row = WindowSnapshot.list().first { $0.id == CGWindowID(panel.windowNumber) && $0.pid == getpid() }
+            let safe = row.flatMap { Target.make(window:$0,crop:$0.bounds.insetBy(dx:35,dy:41),inset:15) }
+            let problem = safe?.inactiveReason()
+            if safe == nil || problem != nil || monotonic() < deadline-1.25 {
+                if monotonic() >= deadline { self.finishMouseTest(problem ?? "Тестовое окно недоступно."); return }
+                if NSApp.isActive { panel.orderFront(nil) }
+                self.prepareTest(panel,deadline:deadline)
+                return
+            }
             let token = UUID()
             self.token = token
-            self.mouse?.send(MousePacket(kind: "arm", token: token, target: safe, test: true))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self] in
-                guard self?.testingPanel != nil else { return }
-                self?.finishMouseTest("Тест не получил ответ watchdog.")
+            self.mouse?.send(MousePacket(kind:"arm",token:token,target:safe,test:true))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { [weak self, weak panel] in
+                guard let panel, self?.testingPanel === panel, self?.token == token else { return }
+                self?.finishMouseTest("Нет ответа защитного таймера.")
             }
         }
     }
 
     private func sendMouseTest() {
-        guard let panel = testingPanel, let token,
+        guard !testFinishing, let panel = testingPanel, let token,
               let row = WindowSnapshot.list().first(where: { $0.id == CGWindowID(panel.windowNumber) }) else { return }
         let point = CGPoint(x: row.bounds.midX, y: row.bounds.midY + 13)
         mouse?.send(MousePacket(kind: "command", token: token, point: point, boost: true, time: monotonic(), test: true))
     }
 
     private func finishMouseTest(_ detail: String) {
-        guard let panel = testingPanel else { return }
+        guard let panel = testingPanel, !testFinishing else { return }
+        testFinishing = true
         let watchdog = detail.hasPrefix("Watchdog")
         mouse?.send(MousePacket(kind: "pause"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in
@@ -1307,9 +1849,28 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 self.testPhase = 0
                 self.logger.notice("Physical test failed: \(detail, privacy: .public); down=\(self.testDown) up=\(self.testUp) cursor=\(self.testPointer)")
-                self.setMode(.paused, "Проверка мыши не прошла. \(detail) Проверьте разрешения и повторите.")
+                self.setMode(.paused, "Проверка мыши не прошла. \(detail)")
             }
         }
+    }
+
+    private var laboratory: LabWindow?
+    @objc private func enterLab() {
+        guard !terminating, testingPanel == nil, !checkingDisplay, brain != nil else { return }
+        halt(.stopped,"Переход в лабораторию. Управление выключено.")
+        // One-way switch. Leave no live controller reachable from a lab control.
+        shutdown()
+        settingsPanel.close()
+        modelPanel.close()
+        window.orderOut(nil)
+        window.delegate = nil
+        window.close()
+        NotificationCenter.default.removeObserver(self)
+        brain = nil
+        let lab = LabWindow()
+        laboratory = lab
+        NSApp.delegate = lab
+        lab.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification))
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
@@ -1320,7 +1881,16 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        shutdown()
+        return .terminateNow
+    }
+
+    private func shutdown() {
+        guard !terminating else { return }
         terminating = true
+        recoveryID = UUID()
+        stateID = UUID()
+        pendingRound = nil
         feed?.stop()
         timer?.invalidate()
         mouse?.close()
@@ -1330,7 +1900,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         armed = false
         logTelemetry(at: monotonic(), reason: "Приложение завершено.")
         telemetry?.finish(wait: true)
-        return .terminateNow
+        telemetry = nil
+        mouse = nil
+        feed = nil
     }
 }
 

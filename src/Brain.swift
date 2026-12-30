@@ -43,6 +43,7 @@ struct BrainReading {
     let sensoryRates: [SIMD2<Float>]
     let requestedRates: [SIMD2<Float>]
     let appliedRates: [SIMD2<Float>]
+    let beforeFilter: Float
     let angle: Float
     let escapeFraction: Float
     let boost: Bool
@@ -152,11 +153,18 @@ final class Brain: @unchecked Sendable {
         for (index, type) in types.enumerated() {
             let sets = [0, 1].map { flysim_set_by_celltype_prefix(model, type, Int32($0)) }
             let sizes = sets.map { flysim_set_size(model, $0) }
+            // A prefix can include unrelated types (e.g. LC4 vs LC40/45/46).
+            // Verify the exact row set before using the API's sided prefix sets.
+            let exact = flysim_set_by_celltype(model, type)
+            let exactRows = Set((0..<flysim_set_size(model,exact)).map { droslither_row(model,exact,$0) })
+            guard !exactRows.isEmpty, exactRows.count == Int(sizes[0]+sizes[1]) else {
+                throw Failure("Нет точного двустороннего соответствия для группы \(type).")
+            }
             guard sizes.allSatisfy({ $0 > 0 }) else { throw Failure("Группа \(type) отсутствует на одной из сторон: \(sizes).") }
             for (group, count) in zip(sets, sizes) {
                 for i in 0..<count {
                     let row = droslither_row(model, group, i)
-                    guard row < metadata.neurons, used.insert(row).inserted else {
+                    guard row < metadata.neurons, exactRows.contains(row), used.insert(row).inserted else {
                         throw Failure("Пересекающиеся группы нейронов в config.json.")
                     }
                 }
@@ -176,7 +184,15 @@ final class Brain: @unchecked Sendable {
         boostDwell = 0
     }
 
-    func step(_ drive: Drive, render: Bool = true, fixedSteps: Int32? = nil) -> BrainReading? {
+    // Passive lab taps on the already-downloaded production rate buffer.
+    func rates(at groups: [String:[[UInt32]]]) -> [String:[Float]] {
+        guard let sim, let rates = flysim_rate_buffer(sim,nil) else { return [:] }
+        return groups.mapValues { pair in
+            pair.map { rows in rows.reduce(Float(0)) { $0 + rates[Int($1)] } / Float(rows.count) }
+        }
+    }
+
+    func step(_ drive: Drive, render: Bool = true, fixedSteps: Int32? = nil, spreadOnset: Bool = false) -> BrainReading? {
         guard let sim, inputs.count == 3, outputs.count == 2,
               [drive.food, drive.threat, drive.flow].allSatisfy({
                   (0...1.0001).contains($0.x) && (0...1.0001).contains($0.y)
@@ -192,6 +208,11 @@ final class Brain: @unchecked Sendable {
                 // Keep the tested 6.25 Hz contralateral looming response.
                 let onset: Float = group == 1 ? 6 : 8
                 let threshold: Float = applied[group][side] > 0 ? onset * 0.75 : onset
+                #if LAB_PHASE
+                if spreadOnset && hz >= threshold && applied[group][side] == 0 {
+                    droslither_spread_phase(sim, inputs[group][side])
+                }
+                #endif
                 applied[group][side] = hz >= threshold ? hz : 0
                 flysim_clamp(sim, inputs[group][side], applied[group][side])
             }
@@ -236,7 +257,7 @@ final class Brain: @unchecked Sendable {
         let glow = render ? cloud.rows.map { rates[Int($0)] } : []
         let compute = ProcessInfo.processInfo.systemUptime - start
         return BrainReading(turnRate: steering, escapeRate: escape, sensoryRates: sensory, requestedRates: requested, appliedRates: applied,
-                            angle: turn, escapeFraction: escapeFraction, boost: boost, spikes: droslither_spikes_in_last_tick(sim),
+                            beforeFilter: targetAngle, angle: turn, escapeFraction: escapeFraction, boost: boost, spikes: droslither_spikes_in_last_tick(sim),
                             simulatedMilliseconds: Int(ticks), computeMilliseconds: compute * 1000,
                             metalMilliseconds: metalMilliseconds,
                             speed: Double(ticks) / 1000 / max(elapsed, compute), glow: glow)

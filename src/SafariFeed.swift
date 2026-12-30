@@ -8,12 +8,13 @@ struct SafariSnapshot: Decodable {
     let food, prey: [[Float]]
     let snakes: [[[Float]]]
     var aim: Float? = nil
+    var proof: UInt32? = nil
 
     var valid: Bool {
         func row(_ a: [Float], _ count: Int) -> Bool {
             a.count == count && a.allSatisfy { $0.isFinite && abs($0) < 1_000_000 }
         }
-        return (aim.map { $0.isFinite && abs($0) <= .pi } ?? true) && row(pose, 3) && row(camera, 6) && (0.001...20).contains(camera[2])
+        return (proof.map { $0 <= 0xFFFFFF } ?? true) && (aim.map { $0.isFinite && abs($0) <= .pi } ?? true) && row(pose, 3) && row(camera, 6) && (0.001...20).contains(camera[2])
             && (100...32000).contains(camera[3]) && (100...32000).contains(camera[4])
             && food.count + prey.count <= 2400 && snakes.count <= 128
             && (food + prey).allSatisfy { row($0, 3) && $0[2] > 0 }
@@ -38,15 +39,29 @@ final class SafariFeed: @unchecked Sendable {
     private let lock = NSLock()
     private var latest: TimedWorld?
     private var status = "Ожидание Safari"
+    private var listening = false
+    private var connected = false
     private var dead = false
     private var stopped = false
-    private struct Reply: Decodable { let seq: Int; let state: String }
+    private struct Reply: Decodable { let seq: Int; let state: String; let proof: UInt32?; let restart: [Float]? }
+    private var lastReply: (Reply, Double)?
+    func continuation() -> (String, Double, UInt32, [Float]?)? {
+        lock.withLock {
+            guard connected, let (message, sent) = lastReply, let proof = message.proof,
+                  proof <= 0xffffff, monotonic() - sent < 0.105 else { return nil }
+            return (message.state, sent, proof, message.restart)
+        }
+    }
 
     func read() -> (world: TimedWorld?, status: String, dead: Bool) {
         lock.withLock {
             if let latest, monotonic() - latest.time >= 0.105 { return (nil, "Нет свежих данных", false) }
             return (latest, status, dead)
         }
+    }
+
+    func transport() -> (listening: Bool, connected: Bool) {
+        lock.withLock { (listening, connected) }
     }
 
     private func publish(_ message: String, _ sample: TimedWorld? = nil, dead: Bool = false) {
@@ -77,6 +92,7 @@ final class SafariFeed: @unchecked Sendable {
             guard let self, !self.stopped else { return }
             switch state {
             case .ready:
+                self.lock.withLock { self.listening = true }
                 guard let port = server?.port else { return }
                 let script = Bundle.main.url(forResource: "SafariWorld", withExtension: "js")
                     .flatMap { try? String(contentsOf: $0, encoding: .utf8) }?
@@ -84,6 +100,7 @@ final class SafariFeed: @unchecked Sendable {
                     .replacingOccurrences(of: "__KEY__", with: token)
                 DispatchQueue.main.async { ready(script) }
             case .failed:
+                self.lock.withLock { self.listening = false }
                 self.publish("Ошибка подключения")
                 DispatchQueue.main.async { ready(nil) }
             default: break
@@ -95,7 +112,10 @@ final class SafariFeed: @unchecked Sendable {
             connection.stateUpdateHandler = { [weak self, weak connection] state in
                 guard let self, let connection, connection === self.peer else { return }
                 switch state {
-                case .ready: self.poll(connection)
+                case .ready:
+                    self.lock.withLock { self.connected = true }
+                    self.publish("Браузер подключён, ожидаем данные")
+                    self.poll(connection)
                 case .failed, .cancelled: self.drop(connection)
                 default: break
                 }
@@ -111,6 +131,7 @@ final class SafariFeed: @unchecked Sendable {
     private func drop(_ c: NWConnection) {
         guard c === peer else { return }
         peer = nil
+        lock.withLock { connected = false; lastReply = nil }
         c.cancel()
         lastPose = nil
         publish("Safari отключён")
@@ -131,6 +152,7 @@ final class SafariFeed: @unchecked Sendable {
             guard error == nil, complete, let data, data.count <= 512_000,
                   let reply = try? JSONDecoder().decode(Reply.self, from: data), reply.seq == seq
             else { self.drop(c); return }
+            self.lock.withLock { self.lastReply = (reply, sent) }
             if reply.state == "live", let value = try? JSONDecoder().decode(SafariSnapshot.self, from: data),
                value.valid, monotonic() - sent < 0.085 {
                 let pos = Array(value.pose.prefix(2))
@@ -139,7 +161,15 @@ final class SafariFeed: @unchecked Sendable {
                     self.publish("Подключено", TimedWorld(value: value, time: sent))
                 } else { self.publish("Координаты замерли") }
             } else {
-                self.publish(reply.state == "dead" ? "Партия завершена" : "Нет данных игры", dead: reply.state == "dead")
+                let message: String
+                switch reply.state {
+                case "dead": message = "Партия завершена"
+                case "hidden": message = "Игровая вкладка скрыта"
+                case "idle": message = "Игрок не найден"
+                case "live" where monotonic() - sent >= 0.085: message = "Кадр игры запоздал"
+                default: message = "Недопустимая геометрия игры"
+                }
+                self.publish(message, dead: reply.state == "dead" && monotonic()-sent < 0.085)
             }
             self.queue.asyncAfter(deadline: .now() + max(0.001, sent + 1/30.0 - monotonic())) { [weak self, weak c] in
                 if let c { self?.poll(c) }
@@ -150,6 +180,7 @@ final class SafariFeed: @unchecked Sendable {
     func stop() {
         queue.async {
             self.stopped = true
+            self.lock.withLock { self.listening = false; self.connected = false }
             self.listener?.cancel()
             self.listener = nil
             if let peer = self.peer { self.drop(peer) }

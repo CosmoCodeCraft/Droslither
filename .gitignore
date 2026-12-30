@@ -1,3 +1,4 @@
 .cache/
 Droslither.app/
 .DS_Store
+.droslither-session

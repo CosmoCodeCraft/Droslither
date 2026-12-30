@@ -5,7 +5,9 @@ import simd
 final class BrainView: NSView {
     private let pixels = CALayer()
     private let title = NSTextField(labelWithString: "")
-    private let controls = NSTextField(labelWithString: "Вращение — мышь · Масштаб — прокрутка · Сброс — двойной щелчок")
+    private let controls = NSTextField(labelWithString: "Яркость · 0–500 Гц   ⇧ + мышь · сдвиг   Двойной щелчок · сброс")
+    private var backing: CGFloat = 1
+    private var pan = CGPoint.zero
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private var points: [SIMD3<Float>] = []
     private var energy: [Float] = []
@@ -28,6 +30,7 @@ final class BrainView: NSView {
         layer?.backgroundColor = NSColor(srgbRed: 0.03, green: 0.06, blue: 0.1, alpha: 1).cgColor
         layer?.masksToBounds = true
         pixels.contentsGravity = .resize
+        pixels.magnificationFilter = .nearest
         layer?.addSublayer(pixels)
         title.font = .systemFont(ofSize: 13, weight: .semibold)
         controls.font = .systemFont(ofSize: 11)
@@ -103,6 +106,7 @@ final class BrainView: NSView {
         azimuth = 0
         elevation = 0
         zoom = 1
+        pan = .zero
         reproject()
     }
 
@@ -113,6 +117,12 @@ final class BrainView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard enabled else { return }
+        if event.modifierFlags.contains(.shift) {
+            pan.x += event.deltaX
+            pan.y += event.deltaY
+            reproject()
+            return
+        }
         azimuth -= Float(event.deltaX) * 0.010
         elevation = min(1.45, max(-1.45, elevation + Float(event.deltaY) * 0.010))
         reproject()
@@ -132,6 +142,11 @@ final class BrainView: NSView {
         reproject()
     }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
+    }
+
     override func layout() {
         super.layout()
         CATransaction.begin()
@@ -140,8 +155,9 @@ final class BrainView: NSView {
         CATransaction.commit()
         title.frame = NSRect(x: 12, y: 9, width: max(0, bounds.width - 24), height: 20)
         controls.frame = NSRect(x: 12, y: max(0, bounds.height - 23), width: max(0, bounds.width - 24), height: 16)
-        let scale = 760 / max(760, bounds.width, bounds.height)
-        let size = (Int(bounds.width * scale), Int(bounds.height * scale))
+        backing = min(window?.backingScaleFactor ?? 2, 1600 / max(1, bounds.width, bounds.height))
+        pixels.contentsScale = backing
+        let size = (Int(bounds.width * backing), Int(bounds.height * backing))
         if size != (width, height) {
             (width, height) = size
             reproject()
@@ -168,8 +184,8 @@ final class BrainView: NSView {
             let z = az * point.x + ax * point.z
             let y = ey * point.y - ez * z
             let depth = ez * point.y + ey * z
-            let px = width / 2 + Int(x * scale)
-            let py = height / 2 - Int(y * scale)
+            let px = width / 2 + Int(x * scale + Float(pan.x * backing))
+            let py = height / 2 - Int(y * scale - Float(pan.y * backing))
             guard px > 0, px < width - 2, py > 0, py < height - 2 else { continue }
             let position = py * width + px
             projected[index] = position
@@ -177,6 +193,8 @@ final class BrainView: NSView {
             let body = (light << 16) | ((light + 55) << 8) | (light + 85)
             anatomy[position] = max(anatomy[position], body)
             anatomy[position + 1] = max(anatomy[position + 1], body)
+            anatomy[position - 1] = max(anatomy[position - 1], body)
+            anatomy[position - width] = max(anatomy[position - width], body)
             anatomy[position + width] = max(anatomy[position + width], body)
         }
         drawCloud()
@@ -194,7 +212,7 @@ final class BrainView: NSView {
             let green = UInt32(178 + 77 * power)
             let blue = UInt32(217 + 38 * power)
             let color = (red << 16) | (green << 8) | blue
-            for p in [position - 1, position, position + 1, position - width, position + width, position + width + 1] {
+            for p in [position - 1, position, position + 1, position - width, position + width] {
                 buffer[p] = max(buffer[p], color)
             }
         }
@@ -203,7 +221,7 @@ final class BrainView: NSView {
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                                   bytesPerRow: 4 * width, space: colorSpace,
                                   bitmapInfo: [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue)],
-                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return }
+                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         pixels.contents = image
@@ -215,6 +233,8 @@ final class BrainView: NSView {
 final class VisualPane: NSView {
     private let brain: BrainView
     private let preview: NSView
+    private let divider = NSView()
+    private var fraction = UserDefaults.standard.object(forKey: "workspaceBrainFraction") as? Double ?? 0.55
 
     init(brain: BrainView, preview: NSView) {
         self.brain = brain
@@ -224,21 +244,72 @@ final class VisualPane: NSView {
         preview.clipsToBounds = true
         addSubview(brain)
         addSubview(preview)
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        addSubview(divider)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
 
     override func layout() {
         super.layout()
-        let previewWidth = preview.isHidden ? 0 : floor(bounds.width * 0.43)
-        let brainWidth = max(0, bounds.width - (preview.isHidden ? 0 : previewWidth + 8))
-        brain.frame = NSRect(x: 0, y: 0, width: brainWidth, height: bounds.height)
-        preview.frame = NSRect(x: brainWidth + 8, y: 0, width: previewWidth, height: bounds.height)
+        let split = !preview.isHidden
+        let available = max(0, bounds.width - (split ? 8 : 0))
+        let left = split ? floor(available * fraction) : available
+        brain.frame = NSRect(x: 0, y: 0, width: left, height: bounds.height)
+        divider.isHidden = !split
+        divider.frame = NSRect(x: left + 3, y: 0, width: 2, height: bounds.height)
+        preview.frame = NSRect(x: left + 8, y: 0, width: max(0, available - left), height: bounds.height)
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if !divider.isHidden { addCursorRect(divider.frame.insetBy(dx: -3, dy: 0), cursor: .resizeLeftRight) }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !preview.isHidden, bounds.width > 12 else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        fraction = max(0.25, min(0.75, Double(point.x / (bounds.width - 8))))
+        needsLayout = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        UserDefaults.standard.set(fraction, forKey: "workspaceBrainFraction")
     }
 }
 
 final class PreviewView: NSView {
     var showsOverlays = true
+    var layers = Set(0...3)
+    var editingHUD = false { didSet { needsDisplay = true } }
+    var regions = PerceptionSettings().hud
+    var changedHUD: (([[Float]]) -> Void)?
+    private var drag: (Int,CGPoint,[Float],Bool)?
+    private func box(_ b: [Float]) -> CGRect {
+        let r = imageRect
+        return CGRect(x: r.minX + r.width * CGFloat(b[0]), y: r.minY + r.height * CGFloat(b[1]),
+                      width: r.width * CGFloat(b[2]), height: r.height * CGFloat(b[3]))
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard editingHUD, let (i,start,b,resize) = drag, imageRect.width > 0, imageRect.height > 0 else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let dx = Float((point.x-start.x)/imageRect.width), dy = Float((point.y-start.y)/imageRect.height)
+        var next = b
+        if resize {
+            next[2] = min(1-b[0],max(0.025,b[2]+dx))
+            next[3] = min(1-b[1],max(0.025,b[3]+dy))
+        } else {
+            next[0] = min(1-b[2],max(0,b[0]+dx))
+            next[1] = min(1-b[3],max(0,b[1]+dy))
+        }
+        regions[i] = next
+        needsDisplay = true
+    }
+    override func mouseUp(with event: NSEvent) {
+        if drag != nil { drag = nil; changedHUD?(regions) }
+    }
     var renderedFrame: CapturedFrame?
     var image: CGImage?
     var reading: VisionReading?
@@ -254,6 +325,14 @@ final class PreviewView: NSView {
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let rect = imageRect
+        if editingHUD {
+            for i in regions.indices.reversed() {
+                let area = box(regions[i])
+                let resize = hypot(area.maxX-point.x,area.maxY-point.y) < 10
+                if resize || area.contains(point) { drag = (i, point, regions[i], resize); break }
+            }
+            return
+        }
         if rect.contains(point), let renderedFrame {
             selected?(CGPoint(x: (point.x - rect.minX) / rect.width,
                               y: (point.y - rect.minY) / rect.height), renderedFrame)
@@ -281,6 +360,20 @@ final class PreviewView: NSView {
         context.setStrokeColor(NSColor.systemCyan.cgColor)
         context.setLineWidth(1)
         context.stroke(rect.insetBy(dx: rect.width * inset.x, dy: rect.height * inset.y))
+        if editingHUD {
+            for (i, region) in regions.enumerated() {
+                let r = box(region)
+                context.setStrokeColor(NSColor.systemYellow.cgColor)
+                context.stroke(r)
+                context.setFillColor(NSColor.systemYellow.cgColor)
+                context.fill(CGRect(x: r.maxX-6, y:r.maxY-6, width: 8, height: 8))
+                let names = ["Заголовок","Лидеры","Карта","Счёт"]
+                let label = i < names.count ? names[i] : "Зона \(i+1)"
+                (label as NSString).draw(at: r.origin, withAttributes: [.foregroundColor:NSColor.white,
+                    .backgroundColor:NSColor.black, .font:NSFont.systemFont(ofSize: 11)])
+            }
+            return
+        }
         guard showsOverlays, let reading else { return }
         func at(_ p: SIMD2<Float>) -> CGPoint {
             CGPoint(x: rect.minX + CGFloat(p.x) * rect.width / CGFloat(reading.width),
@@ -307,12 +400,13 @@ final class PreviewView: NSView {
             }
             context.fillPath()
         }
-        for hud in reading.hud {
+        for hud in reading.hud where layers.contains(0) {
             context.setFillColor(NSColor.systemGray.withAlphaComponent(0.26).cgColor)
             context.fill(bounds(hud))
             context.setStrokeColor(NSColor.systemGray.withAlphaComponent(0.78).cgColor)
             context.stroke(bounds(hud))
         }
+        if layers.contains(1) {
         runs(world.boundary.exterior, step: 2, color: .systemRed.withAlphaComponent(0.24))
         runs(world.boundary.contour, step: 2, color: .systemRed)
         runs(world.boundary.provisional, step: 1, color: .systemYellow.withAlphaComponent(0.72))
@@ -324,6 +418,8 @@ final class PreviewView: NSView {
         context.setStrokeColor(NSColor.systemGray.withAlphaComponent(0.72).cgColor)
         context.setLineDash(phase: 0, lengths: [2, 3])
         for area in world.uncertain { context.stroke(bounds(area)) }
+        }
+        if layers.contains(2) {
         for cluster in world.clusters.prefix(12) {
             let c = at(cluster.position)
             let r = max(6, CGFloat(cluster.radius) * sx)
@@ -334,11 +430,13 @@ final class PreviewView: NSView {
         for particle in world.food.prefix(400) {
             circles([particle.position], radius: particle.valuable ? 4.5 : 2.6, color: particle.valuable ? .systemYellow : .systemGreen)
         }
+        }
+        context.setLineDash(phase: 0, lengths: [])
         let legend = "Еда • крупная • скопления    Тело • соперник • граница • интерфейс"
         (legend as NSString).draw(at: CGPoint(x: 8, y: 8), withAttributes: [
             .font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.labelColor
         ])
-        if let head = reading.head, let forward = reading.forward {
+        if layers.contains(3), let head = reading.head, let forward = reading.forward {
             let marker: NSColor = reading.tracked ? .systemYellow : .systemCyan
             circles([head], radius: 6, color: marker)
             context.setStrokeColor(marker.cgColor)

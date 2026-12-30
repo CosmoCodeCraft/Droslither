@@ -1,0 +1,32 @@
+// Local DOM and WebSocket doubles. No browser, input events or network.
+const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:assert/strict");
+let socket, reply, hidden = false, overlay = false;
+const button = { textContent:"Play Again", childElementCount:0, checkVisibility:()=>true,
+  getBoundingClientRect:()=>({left:420, top:280, width:160, height:40}),
+  matches:()=>true, contains:x=>x===button };
+const marker = () => ({ style:{}, setAttribute(){}, remove(){}, cloneNode:marker });
+const w = { foods:[], slithers:[], view_xx:10, view_yy:10, gsc:1, mww:1000, mhh:500 };
+const context = { window:w, crypto:require("node:crypto").webcrypto,
+  location:{hostname:"slither.io"},innerWidth:1000,innerHeight:500,
+  document:{ get hidden(){return hidden}, hasFocus:()=>true, createElement:marker,
+    querySelectorAll:()=>[button], documentElement:{append(){}}, elementFromPoint:()=>overlay?{}:button },
+  WebSocket:class { constructor(){socket=this} send(data){reply=JSON.parse(data)} }
+};
+vm.runInNewContext(fs.readFileSync("src/SafariWorld.js","utf8"),context);
+socket.onopen();
+const read=()=>{ socket.onmessage({data:"17"}); return reply };
+assert.equal(read().state,"idle");
+w.slither={id:11,xx:10,yy:10,ang:0};
+assert.equal(read().state,"live");
+assert.equal(reply.food.length,0);
+w.slither.dying=true;
+assert.deepEqual(read().restart,[0.5,0.6,0.16,0.08]);
+assert.equal(reply.state,"dead");
+overlay=true;
+assert.equal(read().restart,undefined);
+overlay=false;
+button.textContent="Play advertisement";
+assert.equal(read().restart,undefined);
+hidden=true;
+assert.equal(read().state,"hidden");
+console.log("Reader fixture passed: idle, empty field, death, covered/incorrect controls, hidden tab");

@@ -3,6 +3,18 @@
 Локальное приложение macOS для эксперимента с FlyWire. Игра работает в отдельном окне Safari. Droslither захватывает отмеченный прямоугольник, стимулирует модель по видимым объектам и преобразует активность нисходящих нейронов в команды мыши.
 
 
+## 0.8.0 — Offline sensorimotor laboratory
+
+Run `./run.sh --lab` with the live app closed, or choose «Сеанс → Открыть автономную лабораторию» (⇧⌘L). This releases live control. The standalone laboratory requires no browser, network, screen capture or input permissions. Use «Сброс» after editing parameters, then «Старт». Run `./run.sh --lab-check` for the installed self-check.
+
+- [Lab guide and reproducible Metal experiments](LAB.md) covers 15 scenes, two bodies, controlled pulses, the 2.5D panorama, passive readouts, matched results and collision diagnostics. Distributed stimulus onset improved short paired trials. Sustained responses remain unreliable. Live neural parameters are unchanged.
+- [Live workspace and safety](WORKSPACE.md) covers independent readiness indicators, small window changes, editable HUD regions, and explicit opt-in for verified round continuation. Pair the new Safari reader and repeat the signed build's mouse safety test before a live session.
+- This public source requires a separately supplied local FlySim bridge and the model data described below. No bridge, binary, dataset or signing material is included. The phase experiment is optional. Use a bridge supporting `droslither_spread_phase` for these trials.
+
+## 0.7.0 — Research workspace
+
+The four workspace pages separate startup readiness, the connectome, synchronized time-series inspection, and diagnostics. Start activates the selected Safari window and waits for verified readiness. Choose zero delay or a countdown next to the primary control. Re-pair Safari with the new reader for direct pose verification without a head-colour sample. See [startup diagnosis, controls and measurements](WORKSPACE.md).
+
 ## 0.6.1 — Closed-loop steering
 
 Escape no longer triggers sustained game boost. Safari-mode steering uses the calibrated viewport centre. Threat input uses relative approach and bounded wall occupancy. See [behavior experiments and limitations](BEHAVIOR.md). Re-pair Safari to log browser aim and measured body heading.

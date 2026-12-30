@@ -115,6 +115,11 @@ fi
 app="$candidate/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" "$cache/build"
 mkdir -p "$staging/build"
+if [[ -s "$cache/annotations-783.tsv" ]]; then
+  python3 src/lab_rows.py "$cache/flywire.bin" "$cache/annotations-783.tsv" "$app/Resources/lab-rows.json"
+fi
+features=()
+if grep -q 'droslither_spread_phase' "$bridge/BrainBridge.h"; then features+=(-D LAB_PHASE); fi
 cp src/Info.plist "$app/Info.plist"
 cp src/SafariWorld.js "$app/Resources/"
 cp "$flysim/LICENSE" "$app/Resources/FlySim-LICENSE.txt"
@@ -124,7 +129,7 @@ printf 'Build UTC: %s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" > "$app/Resources
 clang -x c -std=c11 -O3 -mmacosx-version-min=15.0 -I "$flysim/src" -c "$bridge/BrainBridge.c" -o "$staging/build/flysim.o"
 python3 "$bridge/prepare_metal.py" "$flysim/src/flysim_metal.m" "$staging/build/metal.m"
 clang -x objective-c -O3 -mmacosx-version-min=15.0 -fobjc-arc -I "$flysim/src" -c "$staging/build/metal.m" -o "$staging/build/metal.o"
-swiftc -swift-version 5 -target arm64-apple-macosx15.0 -O -module-cache-path "$cache/build/swift" \
+swiftc ${features[@]+"${features[@]}"} -swift-version 5 -target arm64-apple-macosx15.0 -O -module-cache-path "$cache/build/swift" \
   -Xcc -I -Xcc "$flysim/src" -import-objc-header "$bridge/BrainBridge.h" src/*.swift \
   "$staging/build/flysim.o" "$staging/build/metal.o" \
   -framework Metal -framework ScreenCaptureKit -framework SceneKit -framework Carbon \
@@ -133,7 +138,7 @@ if "$probe"; then
   cp "$project/config.json" "$staging/config.json"
   [[ $# != 0 ]] || set -- --probe
   case "$1" in
-    --probe|--mouse-probe|--vision-probe|--telemetry-probe|--frame-probe|--hud-probe|--layout-probe|--runtime-probe|--response-probe|--behavior-probe)
+    --probe|--mouse-probe|--vision-probe|--telemetry-probe|--frame-probe|--hud-probe|--layout-probe|--runtime-probe|--response-probe|--behavior-probe|--lab-batch|--lab-check|--lab-ui-check)
       "$candidate/Contents/MacOS/Droslither" "$@" ;;
     *) echo "Pass an isolated probe to --check." >&2; exit 2 ;;
   esac

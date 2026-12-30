@@ -18,6 +18,7 @@ struct VisionReading {
     let obstacleStimuli: [ObstacleStimulus]
     let menu: Bool
     let width, height: Int
+    var rejection: String? = nil
     var worldTime: Double? = nil
     var worldSequence: Int? = nil
     var browserHeading: Float? = nil
@@ -73,7 +74,12 @@ final class Vision: @unchecked Sendable {
     private var playerColor: SIMD3<Int32>?
     private var expectedCenter = SIMD2<Float>(0.5, 0.5)
     private let radius: Double
-    private let settings: PerceptionSettings
+    private var settings: PerceptionSettings
+    func setHUD(_ hud: [[Float]]) {
+        settings.hud = hud
+        hudCache = nil
+        prior = nil
+    }
 
     init(radius: Double, settings: PerceptionSettings = PerceptionSettings()) {
         self.radius = radius
@@ -131,11 +137,38 @@ final class Vision: @unchecked Sendable {
         let (hudRects, hud) = exclusions(for: size)
         let raster = Raster(width: width, height: height, stride: CVPixelBufferGetBytesPerRow(image),
                             bytes: raw.assumingMemoryBound(to: UInt8.self))
-        func withoutGameplay(menu: Bool) -> VisionReading {
+        func withoutGameplay(menu: Bool, _ rejection: String? = nil) -> VisionReading {
             prior = nil
             return VisionReading(head: nil, forward: nil, tracked: false, poseTime: time, world: .empty, hud: hudRects,
                 scale: 1, foodBySide: .zero, foreignBySide: .zero, boundaryBySide: .zero, loomingBySide: .zero,
-                drive: Drive(), foodSectors: [], obstacleStimuli: [], menu: menu, width: width, height: height)
+                drive: Drive(), foodSectors: [], obstacleStimuli: [], menu: menu, width: width, height: height, rejection: rejection, worldTime: direct?.time, worldSequence: direct?.value.seq)
+        }
+        if let direct, let proof = direct.value.proof {
+            guard abs(direct.time - time) < 0.08 else {
+                return withoutGameplay(menu: false, "Кадр и данные Safari не совпадают по времени. [skew=\(direct.time-time)]")
+            }
+            guard raster.hasViewportProof(proof) else {
+                return withoutGameplay(menu: false, "Не видны обе метки Safari. Проверьте вкладку и углы поля. [marks]")
+            }
+            guard direct.value.valid else {
+                return withoutGameplay(menu: false, "Ошибочные координаты Safari. [geometry]")
+            }
+            let camera = direct.value.camera
+            let dimensions = SIMD2(Float(width), Float(height))
+            let source = SIMD2(camera[3], camera[4])
+            let factors = dimensions / source
+            let heading = direct.value.pose[2]
+            let forward = SIMD2(cos(heading), sin(heading))
+            let head = (SIMD2(direct.value.pose[0]-camera[0], direct.value.pose[1]-camera[1]) * camera[2]
+                       + source * 0.5) * factors
+            let scale = max(3.8, bodyWidth ?? 28 * camera[2] * factors.min())
+            guard head.x >= 0, head.y >= 0, head.x < dimensions.x, head.y < dimensions.y,
+                  let world = direct.value.project(head: head, forward: forward, scale: scale,
+                                                   width: width, height: height, setting: settings) else {
+                return withoutGameplay(menu: false, "Проекция Safari вне поля. Проверьте границы. [head=\(head) scale=\(factors)]")
+            }
+            return observe(head: head, direction: forward, tracked: false, world: world, hudRects: hudRects,
+                           scale: scale, time: time, width: width, height: height, direct: direct)
         }
         if menu || raster.hasMenuButtons() { reset(); return withoutGameplay(menu: true) }
         let mid = expectedCenter * SIMD2(Float(width), Float(height))
@@ -324,6 +357,18 @@ final class Vision: @unchecked Sendable {
                 previousBoundary: old?.world.boundary.candidates ?? [],
                 previousForeign: lastBodyEvidence?.points ?? [], settings: settings)
         }
+        return observe(head: head, direction: direction, tracked: tracked, world: world, hudRects: hudRects,
+                       scale: scale, time: time, width: width, height: height, direct: direct)
+    }
+
+    private func observe(head: SIMD2<Float>?, direction: SIMD2<Float>?, tracked: Bool, world: WorldFrame,
+                         hudRects: [CGRect], scale: Float, time: Double, width: Int, height: Int,
+                         direct: TimedWorld?) -> VisionReading {
+        let observationTime = direct?.time ?? time
+        let size = CGSize(width: width, height: height)
+        let old = prior.flatMap {
+            observationTime > $0.time && observationTime - $0.time < 0.17 && $0.size == size ? $0 : nil
+        }
         var drive = Drive()
         var food = FoodStimulus()
         var foreign = ThreatStimulus(), boundary = ThreatStimulus(), uncertain = ThreatStimulus(), provisional = ThreatStimulus()
@@ -365,7 +410,7 @@ final class Vision: @unchecked Sendable {
         } else {
             prior = nil
         }
-        return VisionReading(head: head, forward: direction, tracked: tracked, poseTime: lastEyeTime ?? time, world: world, hud: hudRects,
+        return VisionReading(head: head, forward: direction, tracked: tracked, poseTime: direct?.value.proof != nil ? time : lastEyeTime ?? time, world: world, hud: hudRects,
                              scale: scale, foodBySide: food.sides, foreignBySide: foreign.staticInput,
                              boundaryBySide: boundary.staticInput, loomingBySide: looming, drive: drive,
                              foodSectors: food.sectors,
@@ -525,6 +570,43 @@ func visionProbe() throws {
           menu.drive.threat == .zero else { throw Failure("Game-over form reached the perception or stimulation path.") }
     try occupancyProbe()
     try sensoryProbe()
+    let directVision = Vision(radius: 0.2)
+    let proof: UInt32 = 0xDC3BA8
+    let snapshot = SafariSnapshot(seq: 1, player: 1, pose: [960, 1000, 0.3],
+        camera: [960, 1000, 1, Float(width), Float(height), 1000], food: [[1000,1000,5]],
+        prey: [], snakes: [], proof: proof)
+    let received = TimedWorld(value: snapshot, time: 2)
+    guard directVision.analyze(image, time: 2, direct: received)?.head == nil else {
+        throw Failure("Unverified browser tab supplied a motor pose.")
+    }
+    CVPixelBufferLockBaseAddress(image, [])
+    paint(Int(Float(width)*0.06), Int(Float(height)*0.54), 4, SIMD3(168,59,220))
+    paint(Int(Float(width)*0.94), Int(Float(height)*0.44), 4, SIMD3(168,59,220))
+    CVPixelBufferUnlockBaseAddress(image, [])
+    guard !directVision.calibrated,
+          let verified = directVision.analyze(image, time: 2, direct: received),
+          verified.head == SIMD2(Float(width)/2, Float(height)/2),
+          verified.browserHeading == 0.3, verified.world.food.count == 1,
+          directVision.analyze(image, time: 2.09, direct: received)?.head == nil else {
+        throw Failure("Browser proof, pixel-independent pose or stale-input rejection failed.")
+    }
+    var round = RoundContinuation(token: UUID(), proof: proof, now: 2)
+    func verifiedPoint(_ id: Int, _ at: Double = 2.01) -> CGPoint? {
+        round.confirm([0.5,0.5,0.20,0.1], frame: CapturedFrame(pixels:image,time:2,id:id),
+                      target:target,now:at,sentAt:2)
+    }
+    guard verifiedPoint(1) == nil, verifiedPoint(2) == nil else { throw Failure("Missing button was accepted.") }
+    CVPixelBufferLockBaseAddress(image, [])
+    paint(width/2,height/2,4,SIMD3(168,59,220))
+    CVPixelBufferUnlockBaseAddress(image, [])
+    guard verifiedPoint(3,2.3) == nil, verifiedPoint(4) == nil, verifiedPoint(4) == nil,
+          verifiedPoint(5) == CGPoint(x:rect.midX,y:rect.midY), verifiedPoint(6) == nil else {
+        throw Failure("Restart evidence must use two fresh distinct frames, one click and signed coordinates.")
+    }
+    directVision.setHUD([[0.25,0.25,0.5,0.5]])
+    guard directVision.analyze(image,time:2,direct:received)?.hud.count == 1 else { throw Failure("HUD cache did not update.") }
+    print("Restart proof: missing, stale, duplicate and replay rejected. HUD updated.")
+    print("Safari viewport proof: a matching current tab passes without pixel-head calibration; missing and stale proof fail.")
     print("Vision OK: scale, tracking expiry, calibration, HUD exclusion, food value and clusters, body occupancy, red boundary, sensory direction, and cursor geometry")
 }
 
@@ -586,5 +668,29 @@ func visionFileProbe(_ args: ArraySlice<String>) throws {
             print(String(format: "food %.3f,%.3f diameter=%.1f relativeValue=%.2f",
                          food.position.x / Float(width), food.position.y / Float(height), food.diameter, food.relativeValue))
         }
+    }
+}
+
+
+extension Raster {
+    func hasViewportProof(_ proof: UInt32, extra: SIMD2<Float>? = nil) -> Bool {
+        let color = SIMD3<Float>(Float((proof >> 16) & 255), Float((proof >> 8) & 255), Float(proof & 255))
+        let anchors: [SIMD2<Float>] = [SIMD2(0.06, 0.54), SIMD2(0.94, 0.44)]
+        for anchor in anchors + (extra.map { [$0] } ?? []) {
+            let cx = Int(anchor.x * Float(width)), cy = Int(anchor.y * Float(height))
+            let dx = anchor == extra ? 2 : max(2, width / 35), dy = anchor == extra ? 2 : max(2, height / 35)
+            var found = false
+            for y in max(1, cy-dy)...min(height-2, cy+dy) {
+                for x in max(1, cx-dx)...min(width-2, cx+dx) {
+                    let i = y * width + x
+                    if simd_distance(self.color(i), color) <= 16,
+                       simd_distance(self.color(i+1), color) <= 16,
+                       simd_distance(self.color(i+width), color) <= 16 { found = true; break }
+                }
+                if found { break }
+            }
+            if !found { return false }
+        }
+        return true
     }
 }
