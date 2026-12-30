@@ -1,7 +1,7 @@
 import CoreGraphics
 import simd
 
-struct FoodParticle {
+struct FoodParticle: Encodable {
     let position: SIMD2<Float>
     let diameter: Float
     let relativeValue: Float
@@ -29,6 +29,7 @@ struct BodyObservation {
     let sectors: [SIMD2<Float>]
     let count: Int
     let uncertainSectors: [SIMD2<Float>]
+    var owners: [Int] = []
 }
 
 struct BoundaryObservation {

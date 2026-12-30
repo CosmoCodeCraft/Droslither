@@ -1,4 +1,4 @@
-// Offline 1 ms profile. State and weights in mV. Input events arrive after
+// Selectable 1 ms profile. State and weights in mV. Input events arrive after
 // integration. The two-tick delay is implemented by the dispatcher's ring.
 inline bool integrate09(thread float &v, thread float &g, thread float &remaining,
                         float arrival, bool imposed, bool pulse, bool additive) {

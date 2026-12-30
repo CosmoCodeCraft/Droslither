@@ -135,7 +135,7 @@ final class LabWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         save.target = self; save.action = #selector(exportResult)
         let dynamics = Dashboard.row([body,decoder,NSView(),save])
         mode.addItems(withTitles:["Исходный кодировщик","Зрительные признаки","Исходный · разные фазы","Зрение · разные фазы","Панорама 2,5D","Панорама · разные фазы"])
-        mode.addItems(withTitles:["Края · опыт","Панорама · края"])
+        mode.addItems(withTitles:["Края · опыт","Панорама · края","Общий · игра"])
         profile.addItems(withTitles:["Динамика 0.8","Интеграция · опыт","Только масштаб · опыт"])
         stimulus.addItems(withTitles:["Ритм","Случайные импульсы","Добавка к напряжению","Случайная добавка"])
         inspect.addItems(withTitles:["LC10a","LPLC2","DNa12","DNp01","DNa01","DNa02","DNg13","DNp09"])
@@ -248,7 +248,8 @@ final class LabWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let selection = mode.indexOfSelectedItem
         c.dynamics = ["legacy","exact","scale"][profile.indexOfSelectedItem]
         c.input = ["periodic","random","additive","additive-random"][stimulus.indexOfSelectedItem]
-        c.coherent = selection >= 6
+        c.shared = selection == 8
+        c.coherent = selection == 6 || selection == 7
         c.retina = [4,5,7].contains(selection)
         c.visual = c.coherent || c.retina || selection == 1 || selection == 3
         c.spread = [2,3,5].contains(selection)

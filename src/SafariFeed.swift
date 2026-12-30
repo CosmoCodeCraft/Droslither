@@ -10,11 +10,22 @@ struct SafariSnapshot: Decodable {
     var aim: Float? = nil
     var proof: UInt32? = nil
 
+    var ids: [Int]? = nil
+    var widths: [Float]? = nil
+    var playerWidth: Float? = nil
+    var radius: Float? = nil
+    var geometryKnown: Bool {
+        guard let ids, let widths, let playerWidth, let radius, ids.count == snakes.count,
+              widths.count == ids.count, !ids.contains(player), Set(ids).count == ids.count,
+              (1...999999).contains(radius), (1...174).contains(playerWidth) else { return false }
+        return widths.allSatisfy { (1...174).contains($0) }
+    }
+
     var valid: Bool {
         func row(_ a: [Float], _ count: Int) -> Bool {
             a.count == count && a.allSatisfy { $0.isFinite && abs($0) < 1_000_000 }
         }
-        return (proof.map { $0 <= 0xFFFFFF } ?? true) && (aim.map { $0.isFinite && abs($0) <= .pi } ?? true) && row(pose, 3) && row(camera, 6) && (0.001...20).contains(camera[2])
+        return (proof.map { $0 <= 0xFFFFFF } ?? true) && (aim.map { $0.isFinite && abs($0) <= .pi } ?? true) && row(pose, 3) && row(camera, 6) && camera[5] > 0 && geometryKnown && (0.001...20).contains(camera[2])
             && (100...32000).contains(camera[3]) && (100...32000).contains(camera[4])
             && food.count + prey.count <= 2400 && snakes.count <= 128
             && (food + prey).allSatisfy { row($0, 3) && $0[2] > 0 }
@@ -163,6 +174,10 @@ final class SafariFeed: @unchecked Sendable {
             } else {
                 let message: String
                 switch reply.state {
+                case "radius": message = "Радиус границы неизвестен. Дождитесь данных карты."
+                case "limit": message = "Превышен предел 2400 частиц. Управление выключено."
+                case "live" where (try? JSONDecoder().decode(SafariSnapshot.self, from:data))?.geometryKnown != true:
+                    message = "Нет размеров тел или границы. Повторите «Код Safari»."
                 case "dead": message = "Партия завершена"
                 case "hidden": message = "Игровая вкладка скрыта"
                 case "idle": message = "Игрок не найден"

@@ -47,6 +47,9 @@ struct BrainReading {
     let angle: Float
     let escapeFraction: Float
     let boost: Bool
+    let dynamics: String
+    let groupSpikes: [[UInt32]]
+    let externalEvents: [[UInt32]]
     let spikes: UInt32
     let simulatedMilliseconds: Int
     let computeMilliseconds: Double
@@ -85,6 +88,12 @@ struct PointCloud {
         self.rows = rows
         self.positions = positions
     }
+}
+
+func filteredTurn(_ previous:Float,_ target:Float,_ seconds:Float) -> Float {
+    let bound = 5.3*seconds
+    let delta = (1-exp(-seconds/0.075))*(target-previous)
+    return previous + min(bound,max(-bound,delta))
 }
 
 // Mutable simulation state is confined to Application.modelQueue (or the standalone probe).
@@ -162,6 +171,9 @@ final class Brain: @unchecked Sendable {
         #endif
     }
 
+    private(set) var profile = "legacy"
+    private var countRows = [[UInt32]]()
+    private var diagnosticsActive = false
     func configureLab(_ config: LabConfig) {
         #if LAB_DYNAMICS
         var flags: UInt32 = config.dynamics == "exact" ? 1 : 0
@@ -169,6 +181,13 @@ final class Brain: @unchecked Sendable {
         if config.input.contains("random") { flags |= 2 }
         if config.input.contains("additive") { flags |= 4 }
         dr_profile(sim, flags, UInt32(config.seed))
+        profile = config.dynamics
+        diagnosticsActive = true
+        if countRows.isEmpty {
+            countRows = (inputs + outputs).flatMap { $0 }.map { set in
+                (0..<flysim_set_size(sim,set)).map { droslither_row(sim,set,$0) }
+            }
+        }
         #endif
     }
 
@@ -291,9 +310,7 @@ final class Brain: @unchecked Sendable {
         let targetAngle = abs(command) < 0.025 ? 0 : command
         let escapePeak = max(escape.x, escape.y)
         let seconds = Float(ticks) * 0.001
-        let maxTurnChange = 5.3 * seconds
-        let turnDelta = (1 - exp(-seconds / 0.075)) * (targetAngle - turn)
-        turn += min(maxTurnChange, max(-maxTurnChange, turnDelta))
+        turn = filteredTurn(turn,targetAngle,seconds)
         boostLoad += (escapePeak - boostLoad) * (1 - exp(-seconds / 0.095))
         // An engineered motor interlock using measured neural rates only.
         // DNp01 also fires during food stimulation. Require looming-pathway
@@ -303,9 +320,19 @@ final class Brain: @unchecked Sendable {
         boostDwell = coordinated && boostLoad >= settings.boostOnHz ? boostDwell + seconds : 0
         boost = coordinated && (boost ? boostLoad >= settings.boostOffHz : boostDwell >= 0.06)
         let glow = render ? cloud.rows.map { rates[Int($0)] } : []
+        var counts = [[UInt32]](), events = [[UInt32]]()
+        #if LAB_DYNAMICS
+        if diagnosticsActive, let d = dr_counts(sim) {
+            for index in stride(from:0,to:countRows.count,by:2) {
+                let rows = countRows[index...index+1]
+                counts.append(rows.map { $0.reduce(UInt32(0)) { $0 + d[Int($1)*4] } })
+                events.append(rows.map { $0.reduce(UInt32(0)) { $0 + d[Int($1)*4+1] } })
+            }
+        }
+        #endif
         let compute = ProcessInfo.processInfo.systemUptime - start
         return BrainReading(turnRate: steering, escapeRate: escape, sensoryRates: sensory, requestedRates: requested, appliedRates: applied,
-                            beforeFilter: targetAngle, angle: turn, escapeFraction: escapeFraction, boost: boost, spikes: droslither_spikes_in_last_tick(sim),
+                            beforeFilter: targetAngle, angle: turn, escapeFraction: escapeFraction, boost: boost, dynamics:profile, groupSpikes:counts, externalEvents:events, spikes: droslither_spikes_in_last_tick(sim),
                             simulatedMilliseconds: Int(ticks), computeMilliseconds: compute * 1000,
                             metalMilliseconds: metalMilliseconds,
                             speed: Double(ticks) / 1000 / max(elapsed, compute), glow: glow)

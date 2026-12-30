@@ -72,6 +72,7 @@ final class NeuralRunner: @unchecked Sendable {
         let showBrain: Bool
     }
 
+    var incidents: IncidentBuffer?
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var input = Input(observation: nil, showBrain: false)
@@ -116,6 +117,7 @@ final class NeuralRunner: @unchecked Sendable {
             self.generation = nil
             self.clock.reset()
             self.stimulated = false
+            self.incidents?.append(IncidentEvent(time:monotonic(),kind:"pause"))
             brain.pause()
         }
     }
@@ -129,7 +131,10 @@ final class NeuralRunner: @unchecked Sendable {
               now - observation.scene.inputTime < SimulationClock.stimulusLifetime,
               now - observation.frame.time < SimulationClock.stimulusLifetime else {
             clock.reset()
-            if stimulated { brain.pause(); stimulated = false }
+            if stimulated {
+                incidents?.append(IncidentEvent(time:now,kind:"pause",message:"stale or missing observation"))
+                brain.pause(); stimulated = false
+            }
             return
         }
         guard let steps = clock.next(now: now, frameTime: observation.frame.time) else { return }
@@ -147,6 +152,7 @@ final class NeuralRunner: @unchecked Sendable {
         simMs += reading.simulatedMilliseconds
         let output = NeuralOutput(observation: observation, reading: reading, started: now, finished: monotonic(),
                                   totalBatches: batches, totalSimMs: simMs)
+        incidents?.batch(output)
         let needsDelivery = lock.withLock {
             pending = output
             if deliveryScheduled { return false }

@@ -5,8 +5,13 @@ typealias Vec = SIMD2<Float>
 
 enum LabScene: String, CaseIterable, Codable {
     case empty, target, symmetric, trail, choice, expanding, frontal, flank, crossing, parallel, wall, conflict, barrier, sweeping, approach
+    case arc, parallelFood, remains, forage
     var title: String {
         switch self {
+        case .arc: return "Дуга границы"
+        case .parallelFood: return "Две цепочки"
+        case .remains: return "Скопление"
+        case .forage: return "Арена с пополнением"
         case .barrier: return "Длинная преграда"
         case .sweeping: return "Подвижная преграда"
         case .approach: return "Встречное движение"
@@ -30,6 +35,8 @@ struct LabConfig: Codable {
     var scene = LabScene.trail
     var dynamics = "legacy"
     var input = "periodic"
+    var shared = false
+    var silence = false
     var visual = false
     var retina = false
     var coherent = false
@@ -127,6 +134,27 @@ struct LabPlant {
         }
         let obstacle = LabDisc(center:Vec(d,y*0.6),radius:0.67*c.size)
         switch c.scene {
+        case .parallelFood,.remains:
+            for i in 0..<14 {
+                let a = d-1.5+Float(i)*0.45
+                if c.scene == .parallelFood { discs += [pellet(a,y),pellet(a,-y)] }
+                else { discs.append(pellet(d+Float(i%4)*0.45,y+Float(i/4)*0.45*c.side,1.45)) }
+            }
+        case .arc,.forage:
+            let radius: Float = c.scene == .arc ? d : 13
+            let count = Int(ceil(2*Float.pi*radius/0.55))
+            for i in 0..<count {
+                let angle = Float(i)*2*Float.pi/Float(count)
+                discs.append(LabDisc(center:radius*Vec(cos(angle),sin(angle)),radius:0.34,contrast:0.72))
+            }
+            if c.scene == .forage {
+                for i in -6...6 {
+                    discs.append(LabDisc(center:Vec(d,Float(i)*0.5*c.side-y*2),radius:c.size*0.43,
+                        velocity:Vec(0,c.side*c.stimulusSpeed)))
+                }
+                for i in 0..<24 { discs.append(pellet(Float(i%8)-3,Float(i/8)*3-3)) }
+                discs.removeAll { $0.collectible && simd_length($0.center)<1 }
+            }
         case .barrier,.sweeping:
             let moving = c.scene == .sweeping
             for i in 0...24 {
@@ -195,6 +223,12 @@ struct LabPlant {
             let p = position, before = discs.count
             discs.removeAll { $0.collectible && simd_distance(p,$0.center) <= 0.5+$0.radius }
             collected += before-discs.count
+        }
+        if config.scene == .forage && elapsed < config.exposureMs && elapsed % 400 == 0 {
+            // Predefined schedule independent of agent trajectory.
+            let k = Float(elapsed/400+config.seed%997)
+            let p = Vec(cos(k*2.4),config.side*sin(k*2.4)) * (3+7*abs(sin(k*0.77)))
+            discs.append(LabDisc(center:p,radius:0.16,collectible:true))
         }
         if elapsed >= config.exposureMs { discs.removeAll(); wallNormal = nil }
     }
@@ -274,10 +308,12 @@ struct LabEye {
         }
         defer { prior = patches; oldHead = pose.head; oldSurfaces = surfaces }
         if c.visual { return LabInput(drive: Self.optical(patches,coherent:c.coherent), patches:patches) }
-        let f = encodeFood(food,pose:pose,sensitivity:sensitivity)
+        let f = encodeFood(food,pose:pose,sensitivity:sensitivity,legacy:!c.shared)
         let t = encodeThreat(surfaces,prior:oldSurfaces,pose:pose,previousHead:oldHead,
             elapsed:LabPlant.dt,cameraShift:.zero,kind:plant.wallNormal == nil ? "body" : "boundary",confidence:0.95)
-        return LabInput(drive:Drive(food:f.input,threat:combineThreat(staticInput:t.staticInput,looming:t.dynamicInput)),obstacles:t.obstacles,patches:patches)
+        var drive = Drive(food:f.input,threat:combineThreat(staticInput:t.staticInput,looming:t.dynamicInput))
+        if c.shared, let oldHead { drive.flow = motionDrive(oldHead-pose.head,plant.forward,16,LabPlant.dt) }
+        return LabInput(drive:drive,obstacles:t.obstacles,patches:patches)
     }
 
     // Experimental bilateral proxies. Direction of stimulus motion is logged,

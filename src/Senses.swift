@@ -16,7 +16,7 @@ struct FoodStimulus {
     var input = SIMD2<Float>.zero
 }
 
-func encodeFood(_ particles: [FoodParticle], pose: SensoryPose, sensitivity: Float) -> FoodStimulus {
+func encodeFood(_ particles: [FoodParticle], pose: SensoryPose, sensitivity: Float, legacy: Bool = false) -> FoodStimulus {
     let count = 16
     let angularStep = 2 * Float.pi / Float(count)
     let reach = min(pose.fieldSide * 0.58, max(pose.scale * 13, pose.fieldSide * 0.20))
@@ -46,7 +46,7 @@ func encodeFood(_ particles: [FoodParticle], pose: SensoryPose, sensitivity: Flo
     let common = min(sides.x, sides.y)
     let contrast = sides - SIMD2(repeating: common)
     // Common stimulation is bounded; directional contrast keeps a separate range.
-    let baseline = 0.14 * (1 - exp(-common * sensitivity))
+    let baseline: Float = (legacy ? 0.14 : 0.5) * (1 - exp(-common * sensitivity))
     let differential = (contrast / (contrast + SIMD2(repeating: 0.48 / sensitivity))) * (0.98 - baseline)
     return FoodStimulus(sectors: bins, sides: sides, input: differential + SIMD2(repeating: baseline))
 }
@@ -66,11 +66,11 @@ struct ThreatStimulus {
 
 func encodeThreat(_ points: [SIMD2<Float>], prior: [SIMD2<Float>], pose: SensoryPose,
                   previousHead: SIMD2<Float>?, elapsed: Float?, cameraShift: SIMD2<Float>?,
-                  kind: String, confidence: Float) -> ThreatStimulus {
+                  kind: String, confidence: Float, owners:[Int] = [], priorOwners:[Int] = []) -> ThreatStimulus {
     let reach = min(pose.fieldSide * 0.64, max(pose.scale * 12, pose.fieldSide * 0.32))
     var result = ThreatStimulus()
     var occupancy = SIMD2<Float>.zero
-    for point in points {
+    for (index,point) in points.enumerated() {
         let delta = point - pose.head
         let distance = simd_length(delta)
         guard distance > 0.1, distance < reach else { continue }
@@ -90,7 +90,11 @@ func encodeThreat(_ points: [SIMD2<Float>], prior: [SIMD2<Float>], pose: Sensory
             let direction = delta / distance
             var best: SIMD2<Float>?
             var error = pow(pose.scale * 0.8 + elapsed * pose.scale * 22, 2)
-            for candidate in prior {
+            for (previous,candidate) in prior.enumerated() {
+                if !owners.isEmpty || !priorOwners.isEmpty {
+                    guard owners.indices.contains(index), priorOwners.indices.contains(previous),
+                          owners[index] == priorOwners[previous] else { continue }
+                }
                 let offset = candidate - previousHead
                 let length = simd_length(offset)
                 guard length > 0.1, simd_dot(offset / length, direction) > 0.92 else { continue }
@@ -123,6 +127,15 @@ func encodeThreat(_ points: [SIMD2<Float>], prior: [SIMD2<Float>], pose: Sensory
     return result
 }
 
+func motionDrive(_ shift:Vec,_ heading:Vec,_ scale:Float,_ dt:Float) -> Vec {
+    guard (0.012...0.17).contains(dt) else { return .zero }
+    let motion = shift * (0.037 / dt)
+    let lateral = heading.x*motion.y-heading.y*motion.x
+    let intensity = min(0.64,simd_length(motion)/max(5,scale))
+    let pan = min(1,max(-1,lateral/max(2,scale*0.52)))
+    return Vec(0.5-pan*0.5,0.5+pan*0.5)*intensity
+}
+
 func sensoryProbe() throws {
     let pose = SensoryPose(head: .zero, forward: SIMD2(1, 0), scale: 16, fieldSide: 360)
     func pellet(_ x: Float, _ y: Float) -> FoodParticle {
@@ -135,6 +148,16 @@ func sensoryProbe() throws {
           abs(symmetric.input.x - symmetric.input.y) < 0.001,
           trail.input.x > trail.input.y + 0.15 else { throw Failure("Food sector symmetry or trail encoding failed.") }
 
+    func rate(_ offsets:[Float], _ old:Bool)->Vec {
+        let items=offsets.map { FoodParticle(position:Vec(64,$0*16),diameter:5,relativeValue:1,confidence:1) }
+        return encodeFood(items,pose:pose,sensitivity:1.45,legacy:old).input*104
+    }
+    print("Food Hz old/new center, paired, single",rate([0],true),rate([0],false),rate([-1,1],true),rate([-1,1],false),rate([1],true))
+    guard rate([0],true).max()<8, rate([-1,1],true).max()<8,
+        rate([0],false).min()>8,rate([-1,1],false).min()>8,
+        rate([1],false).y>rate([1],false).x,
+        encodeThreat([Vec(20,0)],prior:[Vec(28,0)],pose:pose,previousHead:.zero,elapsed:0.03,cameraShift:.zero,
+            kind:"body",confidence:1,owners:[5],priorOwners:[3]).dynamicInput == .zero else { throw Failure("Dead zone or identity regression") }
     let closeWall = Array(repeating: SIMD2<Float>(1, 6), count: 48)
     let wall = encodeThreat(closeWall, prior: [], pose: pose, previousHead: nil,
                             elapsed: nil, cameraShift: nil, kind: "boundary", confidence: 0.97)

@@ -11,8 +11,8 @@ def trials(filename):
             row = json.loads(line)
             if "config" in row:
                 if samples:
-                    assert all(x["trial"] == row["trial"] for x in samples)
-                    assert len(samples) == row["metrics"]["samples"]
+                    if len(samples)!=row["metrics"]["samples"] or any(x["trial"]!=row["trial"] for x in samples):
+                        raise ValueError("Mismatched trace or trial length")
                 yield row, samples
                 samples = []
             else:
@@ -21,10 +21,10 @@ def trials(filename):
         raise ValueError(f"{filename}: incomplete final trial")
 
 def mode(c):
-    return "+".join(x for x in (c.get("dynamics","legacy"),c.get("input","periodic"),"edges" if c.get("coherent") else "", "visual" if c["visual"] else "reference",
+    return "+".join(x for x in (c.get("dynamics","legacy"),c.get("input","periodic"),"edges" if c.get("coherent") else "", "visual" if c["visual"] else ("shared" if c.get("shared") else "reference"),
         "spread" if c["spread"] else "", "retina" if c.get("retina") else "",
         c.get("body","snake"),c.get("decoder","bearing"),c.get("brake","none"),
-        "isolated" if c.get("isolated") else "") if x)
+        "removed" if c.get("silence") else "", "isolated" if c.get("isolated") else "") if x)
 
 def protocol(r, pair=False):
     """Include future fields by default. Only dynamics differs within a pair."""

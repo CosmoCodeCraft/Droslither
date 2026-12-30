@@ -3,8 +3,8 @@
 int main(void) {
     // source -> target -> target (signed feedback)
     uint32_t pre[]={0,1,2}, post[]={1,1}, ptr[]={0,0,2}, idx[]={0,1};
-    for(int profile=0;profile<3;profile++) for(int scenario=0;scenario<6;scenario++){
-        float strengths[]={1,-1,8,3,240,240};
+    for(int profile=0;profile<3;profile++) for(int scenario=0;scenario<7;scenario++){
+        float strengths[]={1,-1,8,3,240,240,127};
         int32_t w[]={lround(.275*strengths[scenario]*16384),scenario==5?lround(150*.275*16384):0};
         float V[]={-52,-52},g[2]={},r[2]={},hz[]={1000,0},phase[2]={},rate[2]={};
         uint8_t a[2]={},b[2]={}; int32_t acc[2]={};
@@ -18,7 +18,7 @@ int main(void) {
         flysim_set_eventdriven(&sim,1);
         droslither_reset(&sim);
         for(int t=0;t<50;t++){
-            hz[0]=(t==0 || (scenario==3 && t%4==0) || (scenario==4 && t<12))?1000:0;
+            hz[0]=(t==0 || (scenario==6 && t<10 && t%2==0) || (scenario==3 && t%4==0) || (scenario==4 && t<12))?1000:0;
             flysim_step(&sim,.001f);
             printf("%d %d %d %.9g %.9g %.9g %d %.9g\n",profile,scenario,t,
                 profile?dr_field(&sim,0)[1]:V[1],profile?dr_field(&sim,1)[1]:g[1],

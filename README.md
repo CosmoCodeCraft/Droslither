@@ -3,11 +3,19 @@
 Локальное приложение macOS для эксперимента с FlyWire. Игра работает в отдельном окне Safari. Droslither захватывает отмеченный прямоугольник, стимулирует модель по видимым объектам и преобразует активность нисходящих нейронов в команды мыши.
 
 
-## 0.9.0 — Dynamics validation
+## 0.10.0 — Neural validation and closed-loop tests
+
+[Methods, measurements and limitations](VALIDATION10.md) · [Offline results](results10.json)
+
+Live gameplay and «Симуляция без мыши» default to «Интеграция 1 мс · 0.10» on the compatible Metal build. Stop control and observation before changing the model profile. «Прежняя динамика · 0.8» restores the earlier integrator. The offline lab retains its historical startup defaults. Choose «Интеграция · опыт» and «Общий · игра» there to test the new integration and transduction together.
+
+После обновления заново вставьте «Код Safari» в игровую вкладку. Сначала проверьте проекцию в режиме «Симуляция без мыши». Запись JSONL включает локальную историю последних 12 секунд. Команды «Сохранить эпизод» и «Открыть папку эпизодов» находятся в меню «Сеанс». Перед управлением пройдите «Проверку мыши» для этой сборки и подтвердите аварийную остановку сочетанием Ctrl+Option+S.
+
+## 0.9.0 — Historical dynamics validation
 
 [Validation report, protocol and limitations](VALIDATION.md) · [Paired offline results](results09.json)
 
-Run `./run.sh --lab` and choose «Интеграция · опыт» for the experimental 1 ms dynamics profile. Live control and lab startup retain legacy dynamics for comparison. The legacy integrator overstates single-contact depolarization by about 22.5×. Treat earlier behavioral conclusions as historical measurements of that implementation.
+Run `./run.sh --lab` and choose «Интеграция · опыт» for the experimental 1 ms dynamics profile. In 0.9, live control and lab startup used legacy dynamics. The legacy integrator overstates single-contact depolarization by about 22.5×. Treat earlier behavioral conclusions as historical measurements of that implementation.
 
 The public source excludes the local FlySim adapter. Testing the new profile requires the compatible private adapter providing dr_profile, dr_counts, dr_field and dr_ablate. setup.sh passes the independent src/Neuron.metal integration function as the third argument of prepare_metal.py. Run `bash tests/dynamics.sh` with this adapter and `python3 -B tests/protocol.py` for standalone reporting checks. Lab reporting now groups complete configurations. Pilot scripts expecting the old printed table should read JSONL instead.
 

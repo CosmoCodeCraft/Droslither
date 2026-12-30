@@ -23,6 +23,8 @@ struct NeuralSample: Encodable {
     let batchRealtimeRatio, computeMs, metalMs: Double
     let batchSimMs: Int
     // This is the full population's count in the last tick of the batch.
+    let dynamics: String
+    let groupSpikes, externalEvents: [[UInt32]]
     let spikesInLastTick: UInt32
     let spikeIntervalSimMs = 1
     let requestedInputHz, sensoryInputHz, sensoryOutputHz: [[Float]]
@@ -42,6 +44,9 @@ struct NeuralSample: Encodable {
         computeMs = reading.computeMilliseconds
         metalMs = reading.metalMilliseconds
         batchSimMs = reading.simulatedMilliseconds
+        dynamics = reading.dynamics
+        groupSpikes = reading.groupSpikes
+        externalEvents = reading.externalEvents
         spikesInLastTick = reading.spikes
         requestedInputHz = reading.requestedRates.map { [$0.x, $0.y] }
         sensoryInputHz = reading.appliedRates.map { [$0.x, $0.y] }
@@ -92,6 +97,7 @@ struct TelemetryRecord: Encodable {
     var confirmedObservation: DiagnosticLink? = nil
     var event: String? = nil
     var automaticModelReset: Bool? = nil
+    var dynamics: String? = nil
     var accelerationAllowed: Bool? = nil
 }
 

@@ -64,6 +64,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private let recordingMode = NSPopUpButton()
     private let recordingStatus = NSTextField(labelWithString: "")
     private let settingsPanel = NSPopover()
+    private let profileChoice = NSPopUpButton()
+    private var dynamics: String {
+        profileChoice.indexOfSelectedItem == 0 ? "exact" : "legacy"
+    }
     private let modelPanel = NSPopover()
     private let sourceStatus = NSTextField(labelWithString: "Источник · экран")
     private var feed: SafariFeed?
@@ -137,6 +141,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var telemetry: Telemetry?
     private var lastTelemetryTime = 0.0
     private var telemetryFrameID: Int?
+    private let incidents = IncidentBuffer()
     private var sessionID = UUID()
     private var detailedTelemetry = false
     private var latestPerception: PerceptionSample?
@@ -158,6 +163,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildUI()
+        neuralRunner.incidents = incidents
         neuralRunner.onFailure = { [weak self] generation in
             guard let self, self.stateID == generation else { return }
             self.halt(.failure, "Ошибка вычисления Metal. Сбросьте мозг перед запуском.")
@@ -193,8 +199,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             preview.regions = perception.hud
             preview.changedHUD = { [weak self] in self?.applyRegions($0) }
             vision = Vision(radius: settings.headSearchRadius, settings: perception)
+            let selected = dynamics
             modelQueue.async { [weak self] in
-                let result = Result { try Brain(Bundle.main.resourceURL!, settings: settings) }
+                let result = Result { () -> Brain in
+                    let model = try Brain(Bundle.main.resourceURL!, settings: settings)
+                    model.configureLab(LabConfig(dynamics:selected))
+                    return model
+                }
                 DispatchQueue.main.async { [weak self] in self?.loaded(result) }
             }
         } catch {
@@ -387,6 +398,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             ("Обновить окна Safari", #selector(refreshWindows), ""),
             ("Калибровать", #selector(calibrate), "k"),
             ("Проверка мыши", #selector(testMouse), "t"),
+            ("Сохранить эпизод", #selector(saveIncident), "i"),
+            ("Открыть папку эпизодов", #selector(showIncidents), ""),
             ("Открыть автономную лабораторию", #selector(enterLab), "l"),
             ("Проверка 3D", #selector(testBrainDisplay), "b"),
             ("Разрешения macOS", #selector(permission), ""),
@@ -463,7 +476,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             text.textColor = .secondaryLabelColor
             return text
         }
-        panel(modelPanel, [renderToggle, resetToggle, note("Автосброс применяется при начале следующей партии. Пауза сохраняет состояние."),
+        profileChoice.addItems(withTitles:["Интеграция 1 мс · 0.10","Прежняя динамика · 0.8"])
+        profileChoice.selectItem(at:settingsDefaults.string(forKey:"liveDynamics") == "legacy" ? 1 : 0)
+        #if !LAB_DYNAMICS
+        profileChoice.selectItem(at:1); profileChoice.isEnabled = false
+        #endif
+        profileChoice.target = self
+        profileChoice.action = #selector(changeDynamics)
+        panel(modelPanel, [profileChoice, note("Игра и наблюдение. Смена после остановки сбрасывает модель."), renderToggle, resetToggle, note("Автосброс применяется при начале следующей партии. Пауза сохраняет состояние."),
             button("Сбросить модель сейчас", #selector(reset)),
             note("Немедленный сброс очищает активность в остановленной модели. Калибровка игры сохраняется."),
             note("Яркость точек соответствует частоте импульсов. Шкала фиксирована до 500 Гц."),
@@ -768,6 +788,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         help.toolTip = reason
         status.textColor = new == .running ? .systemMint : new == .failure ? .systemOrange : .labelColor
         if changed {
+            incidents.append(IncidentEvent(time:monotonic(),kind:"transition",message:new.rawValue+" · "+reason))
             let failed = new == .failure || reason.contains("отменён") || reason.contains("перекрыта")
             let subsystem = reason.contains("Safari") || reason.contains("[window") || reason.contains("[geometry")
                 ? "Safari / окно" : "Управление"
@@ -828,6 +849,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                     latestMouseConfirmation = MouseConfirmation(motor: motor, postedAt: postedAt,
                         confirmedAt: notice.time, frameToPostMs: (postedAt - motor.frameTime) * 1000,
                         frameToCursorConfirmationMs: (notice.time - motor.frameTime) * 1000)
+                    incidents.append(IncidentEvent(time:notice.time,kind:"confirmation",confirmation:latestMouseConfirmation,cursorVerified:notice.cursorVerified))
                     if var trace = observationHistory.last(where: { $0.motor?.commandID == commandID }) {
                         trace.confirmation = latestMouseConfirmation
                         confirmedDiagnostic = trace
@@ -1056,6 +1078,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             openRecording()
         } else {
             logTelemetry(at: monotonic(), reason: "Запись выключена.", event: "recording")
+            incidents.enable(false)
             telemetry?.finish()
             telemetry = nil
             recordingFailure = nil
@@ -1066,6 +1089,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         guard telemetry == nil else { return }
         do {
             telemetry = try Telemetry()
+            incidents.enable(true)
             recordingFailure = nil
             logTelemetry(at: monotonic(), reason: "Запись включена.", event: "recording")
         } catch { recordingFailure = error.localizedDescription }
@@ -1075,6 +1099,29 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         detailedTelemetry = recordingMode.indexOfSelectedItem == 1
         settingsDefaults.set(detailedTelemetry, forKey: "detailedRecording")
         logTelemetry(at: monotonic(), reason: "Частота записи изменена.", event: "configuration")
+    }
+
+    @objc private func showIncidents() {
+        if !NSWorkspace.shared.open(IncidentBuffer.folder) {
+            help.stringValue = "Сначала сохраните эпизод."
+        }
+    }
+    @objc private func saveIncident() { storeIncident("manual",manual:true) }
+    private func storeIncident(_ reason:String,manual:Bool=false) {
+        guard telemetry != nil, let settings else {
+            if manual { help.stringValue = "Включите запись JSONL для сохранения эпизодов." }
+            return
+        }
+        let id=sessionID, selected=dynamics
+        let buffer=incidents
+        modelQueue.async {
+            buffer.snapshot(session:id,settings:settings,dynamics:selected,reason:reason) { [weak self] ok in
+                DispatchQueue.main.async {
+                    if !ok { self?.help.stringValue = "Эпизод не сохранён. Проверьте запись, данные и место на диске." }
+                    else if manual { self?.help.stringValue = "Эпизод сохранён. Сеанс → Открыть папку эпизодов." }
+                }
+            }
+        }
     }
 
     @objc private func openLog() {
@@ -1268,7 +1315,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             mouseConfirmation: confirmed.flatMap { $0.motor?.commandID == diagnostic?.motor?.commandID ? $0.confirmation : nil },
             previewCopyMs: previewCopyMs, brainDrawMs: brainDrawMs, score: scoreSnapshot(at: now),
             configuration: reason != nil ? settings : nil, confirmedObservation: newConfirmation, event: event,
-            automaticModelReset: resetToggle.state == .on, accelerationAllowed: false))
+            automaticModelReset: resetToggle.state == .on, dynamics:dynamics, accelerationAllowed: false))
     }
 
     @objc private func toggleOverlays() {
@@ -1284,6 +1331,20 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         allowRestart = true
         startedParty = nil
     }
+    @objc private func changeDynamics() {
+        guard let brain, mode != .running, mode != .countdown, !observingModel,
+              !armed, pendingRound == nil, !checkingDisplay, testingPanel == nil else {
+            profileChoice.selectItem(at:settingsDefaults.string(forKey:"liveDynamics") == "legacy" ? 1 : 0)
+            help.stringValue = "Сначала остановите управление и симуляцию."
+            return
+        }
+        let selected = dynamics
+        settingsDefaults.set(selected,forKey:"liveDynamics")
+        incidents.enable(telemetry != nil)
+        modelQueue.async { brain.configureLab(LabConfig(dynamics:selected)) }
+        resetBrain(event:"profile_reset")
+    }
+
     @objc private func reset() {
         guard mode != .running, mode != .countdown, !checkingDisplay, testingPanel == nil else { return }
         resetBrain(event: "manual_reset")
@@ -1297,7 +1358,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         latestNeural = nil
         latestDiagnostic = nil
         logTelemetry(at: monotonic(), reason: "Нейронное состояние сброшено.", event: event)
-        modelQueue.async { brain.reset() }
+        modelQueue.async { [incidents] in
+            brain.reset()
+            incidents.append(IncidentEvent(time:monotonic(),kind:"reset",message:event))
+        }
         visionQueue.async { vision.reset() }
     }
 
@@ -1331,6 +1395,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if newParty {
             startedParty = nil
             sessionID = UUID()
+            incidents.enable(telemetry != nil)
             score.clear()
             screenHint = false
             if resetToggle.state == .on { resetBrain(event: "automatic_reset") }
@@ -1354,6 +1419,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func halt(_ state: Mode, _ reason: String) {
+        let retain = mode == .running || mode == .countdown || observingModel || pendingRound != nil
         pendingRound = nil
         activeProof = nil
         stateID = UUID()
@@ -1370,6 +1436,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         mouse?.send(MousePacket(kind: "pause"))
         if let brain { neuralRunner.stop(brain) }
         setMode(state, reason)
+        if retain { storeIncident(reason) }
         if state == .ended { allowRestart = true }
         logger.notice("Session: \(state.rawValue, privacy: .public). \(reason, privacy: .public)")
     }
@@ -1453,6 +1520,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         tracking = false
         validFrames = 0
         if let brain { neuralRunner.stop(brain) }
+        storeIncident("game_over")
         setMode(.ended, "Партия завершена. Мышь отпущена. Проверяем кнопку повтора.")
     }
 
@@ -1591,6 +1659,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 guard let self else { return }
                 self.busy = false
                 if self.stateID == generation {
+                    if self.telemetry != nil, let result {
+                        let geometry = IncidentGeometry(frame,result,channel?.world?.value)
+                        self.incidents.append(IncidentEvent(time:ready,kind:"world",geometry:geometry))
+                    }
                     self.refreshPerception(frame, result, visionStart: start, visionReady: ready)
                 }
                 if previewEnabled {
@@ -1715,7 +1787,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                         dispatchTime: dispatchTime, frameToDispatchMs: (dispatchTime - frame.time) * 1000,
                         x: aim.x, y: aim.y, commandedBearing: bearing, boost: boost))
                     diagnostic.motor = recentMotor.last
+                    incidents.append(IncidentEvent(time:dispatchTime,kind:"dispatch",command:diagnostic.motor))
                     if recentMotor.count > 24 { recentMotor.removeFirst() }
+                } else {
+                    incidents.append(IncidentEvent(time:dispatchTime,kind:"rejected",message:"mouse IPC"))
+                    halt(.paused,"Модуль мыши не принял команду.")
+                    return
                 }
             }
             lastPreviewAim = (frame.id, CGPoint(x: (aim.x - current.crop.minX) / current.crop.width,
@@ -1899,6 +1976,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         mode = .stopped
         armed = false
         logTelemetry(at: monotonic(), reason: "Приложение завершено.")
+        modelQueue.sync {}
+        incidents.flush()
         telemetry?.finish(wait: true)
         telemetry = nil
         mouse = nil

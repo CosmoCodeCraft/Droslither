@@ -23,7 +23,8 @@
     }
   };
   const valid = p => p && Number.isFinite(p.xx) && Number.isFinite(p.yy);
-  const point = p => [p.xx, p.yy];
+  const point = p => [p.xx+(Number.isFinite(p.fx)?p.fx:0),p.yy+(Number.isFinite(p.fy)?p.fy:0)];
+  const diameter = p => Number.isFinite(p.sc) && p.sc>0 && p.sc<=6 ? 29*p.sc : null;
   const food = p => valid(p) && !p.eaten && Number.isFinite(p.sz) && p.sz > 0;
   const pellet = p => [p.xx, p.yy, p.sz];
   let buttonMark;
@@ -62,11 +63,18 @@
     if (!valid(me) || !Number.isFinite(me.ang) || !Array.isArray(w.foods) || !Array.isArray(w.slithers))
       return reply({state:"invalid"});
     const other = w.slithers.filter(s => valid(s) && s !== me && s.id !== me.id && !s.dead && !s.dying);
-    const camera = [w.view_xx, w.view_yy, w.gsc, w.mww || 2*w.mww2, w.mhh || 2*w.mhh2, w.grd || 0];
+    const camera = [w.view_xx, w.view_yy, w.gsc, w.mww || 2*w.mww2, w.mhh || 2*w.mhh2, w.grd];
     if (!camera.every(Number.isFinite) || !Number.isSafeInteger(me.id) || other.length > 128)
       return reply({state:"invalid"});
+    if (!(w.grd>0 && Number.isFinite(w.flux_grd) && w.flux_grd>0)) return reply({state:"radius"});
+    const ids = other.map(s=>s.id), widths = other.map(diameter);
+    if (!diameter(me) || widths.includes(null) || !ids.every(Number.isSafeInteger) ||
+        new Set(ids).size!==ids.length) return reply({state:"invalid"});
+    const foods=w.foods.filter(food), prey=(w.preys||[]).filter(food);
+    if (foods.length+prey.length>2400) return reply({state:"limit"});
     const snakes = other.map(s => {
-      const pts = (s.pts || []).filter(valid).map(point);
+      if ((s.pts||[]).some(p=>!valid(p))) return null;
+      const pts = (s.pts || []).map(point);
       const d = p => Math.hypot(p[0]-s.xx, p[1]-s.yy);
       if (pts.length >= 4096) return null;
       if (pts.length && d(pts[0]) > d(pts[pts.length-1])) pts.reverse();
@@ -75,8 +83,9 @@
     if (snakes.includes(null)) return reply({state:"invalid"});
     const aim = Number.isFinite(w.xm) && Number.isFinite(w.ym) && Math.hypot(w.xm,w.ym) > 16
       ? Math.atan2(w.ym,w.xm) : undefined;
-    const message = JSON.stringify({seq, aim, proof, state:"live", player:me.id, pose:[me.xx,me.yy,me.ang], camera,
-        food:w.foods.filter(food).map(pellet), prey:(w.preys||[]).filter(food).map(pellet), snakes});
+    const message = JSON.stringify({seq, aim, proof, state:"live", player:me.id, pose:[...point(me),me.ang], camera,
+        ids,widths,playerWidth:diameter(me),radius:w.flux_grd,
+        food:foods.map(pellet), prey:prey.map(pellet), snakes});
     if (message.length > 500000) return reply({state:"invalid"});
     ws.send(message);
     } catch { if (ws.readyState===1) reply({state:"invalid"}); }

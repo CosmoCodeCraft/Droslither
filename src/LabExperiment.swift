@@ -55,7 +55,7 @@ struct LabTrace: Encodable {
 }
 
 struct LabSummary: Encodable {
-    let schema = 9
+    let schema = 10
     let trial: Int
     let config: LabConfig
     let neuralConfig: Settings
@@ -146,17 +146,9 @@ final class LabExperiment: @unchecked Sendable {
             if let n = observer.wallNormal { observer.wallNormal = Vec(n.x,-n.y) }
         }
         let sample = on ? eye.sample(observer,sensitivity:brain.settings.perception?.foodSensitivity ?? 1.45) : LabInput()
-        guard let r = brain.step(sample.drive, render:render, fixedSteps:20, spreadOnset:c.spread)
+        guard let r = brain.step(c.silence ? Drive() : sample.drive, render:render, fixedSteps:20, spreadOnset:c.spread)
         else { throw Failure("Ошибка вычисления модели Metal.") }
-        let scene = VisionReading(head:Vec(320,240),forward:plant.forward,tracked:false,poseTime:0,
-            world:.empty,hud:[],scale:16,foodBySide:.zero,foreignBySide:.zero,boundaryBySide:.zero,loomingBySide:.zero,
-            drive:sample.drive,foodSectors:[],obstacleStimuli:[],menu:false,width:640,height:480,worldTime:0)
-        guard let cursor = scene.cursor(r.angle,target:target,escapeFraction:r.escapeFraction) else {
-            throw Failure("Не удалось вычислить угол поворота.")
-        }
-        let raw = Vec(Float(cursor.x)-320,Float(cursor.y)-240)
-        let aim = previousCursor.map { $0 + (raw - $0) * Float(1-exp(-0.020/0.024)) } ?? raw
-        previousCursor = aim
+        let aim = try labBearing(plant,r.angle,r.escapeFraction,target,&previousCursor)
         let heading = plant.heading
         let groups = brain.rates(at:rows)
         guard let defence = groups["DNp09"], defence.count == 2 else { throw Failure("Нет данных DNp09.") }
@@ -196,6 +188,7 @@ final class LabExperiment: @unchecked Sendable {
 
 func labBatch(_ args: [String]) throws {
     var base = LabConfig()
+    var exposureSet = false
     var scenarios = LabScene.allCases
     var trials = 1
     var modes = ["reference"]
@@ -217,7 +210,7 @@ func labBatch(_ args: [String]) throws {
         case "--modes":
             let raw: String = try argument()
             modes = raw.components(separatedBy:",")
-            guard modes.allSatisfy({["reference","visual","spread","visual-spread","retina","retina-spread","edges","retina-edges"].contains($0)}) else {
+            guard modes.allSatisfy({["reference","shared","visual","spread","visual-spread","retina","retina-spread","edges","retina-edges"].contains($0)}) else {
                 throw Failure("Unknown experimental mode")
             }
         case "--dynamics": base.dynamics = try argument()
@@ -225,7 +218,8 @@ func labBatch(_ args: [String]) throws {
         case "--seed": base.seed = try argument()
         case "--trials": trials = try argument()
         case "--duration": base.durationMs = try argument()
-        case "--exposure": base.exposureMs = try argument()
+        case "--exposure": base.exposureMs = try argument(); exposureSet = true
+        case "--remove-input": base.silence = true
         case "--delay": base.delayMs = try argument()
         case "--speed": base.speed = try argument()
         case "--turn": base.maxTurn = try argument()
@@ -255,6 +249,7 @@ func labBatch(_ args: [String]) throws {
         }
     }
     guard (1...100).contains(trials) else { throw Failure("Trials must be in 1...100") }
+    if !exposureSet { base.exposureMs = base.durationMs }
     if suppressBrake { base.brake = .none }
     let lab = try LabExperiment(config:base)
     lab.keepCollision = history
@@ -270,6 +265,7 @@ func labBatch(_ args: [String]) throws {
                 for name in modes {
                     var c = base
                     c.seed += i; c.scene = scene; c.mirror = mirror
+                    c.shared = name == "shared"
                     c.retina = name.hasPrefix("retina")
                     c.coherent = name.hasSuffix("edges")
                     c.visual = c.coherent || c.retina || name.hasPrefix("visual")
@@ -339,4 +335,17 @@ func labCheck() throws {
     }
     guard stop?.speedFraction == 0, stop?.yawRate == 0 else { throw Failure("Common drive forced yaw or failed to brake.") }
     print("Lab OK: field limits, parallel vs radial motion, symmetry, delay, reset, rendering, exact v783 readouts")
+}
+
+func labBearing(_ plant:LabPlant,_ turn:Float,_ escape:Float,_ target:Target,_ previousCursor:inout Vec?) throws -> Vec {
+        let scene = VisionReading(head:Vec(320,240),forward:plant.forward,tracked:false,poseTime:0,
+            world:.empty,hud:[],scale:16,foodBySide:.zero,foreignBySide:.zero,boundaryBySide:.zero,loomingBySide:.zero,
+            drive:Drive(),foodSectors:[],obstacleStimuli:[],menu:false,width:640,height:480,worldTime:0)
+        guard let cursor = scene.cursor(turn,target:target,escapeFraction:escape) else {
+            throw Failure("Не удалось вычислить угол поворота.")
+        }
+        let raw = Vec(Float(cursor.x)-320,Float(cursor.y)-240)
+        let aim = previousCursor.map { $0 + (raw - $0) * Float(1-exp(-0.020/0.024)) } ?? raw
+        previousCursor = aim
+        return aim
 }

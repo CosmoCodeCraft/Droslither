@@ -6,7 +6,7 @@ signal(SIGPIPE, SIG_IGN)
 // Do not let a second invocation of this installation run a live helper
 // alongside the laboratory. Probes use a distinct, isolated build path.
 let entry = CommandLine.arguments.dropFirst().first ?? ""
-let labEntries = ["--lab","--lab-ui-check","--lab-check","--lab-batch"]
+let labEntries = ["--lab-controls","--lab-replay","--lab-incident-test","--lab","--lab-ui-check","--lab-check","--lab-batch"]
 if CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--lab") }) && !labEntries.contains(entry) {
     FileHandle.standardError.write(Data("Укажите режим лаборатории первым аргументом.\n".utf8))
     exit(2)
@@ -20,6 +20,22 @@ func lockSession() {
     }
 }
 if labEntries.contains(entry) { lockSession() }
+if entry == "--lab-replay" || entry == "--lab-incident-test" {
+    do {
+        if entry == "--lab-replay" { try incidentReplay(Array(CommandLine.arguments.dropFirst(2))) }
+        else { try incidentProbe() }
+        exit(0)
+    } catch { print(error.localizedDescription); exit(1) }
+}
+if entry == "--lab-controls" {
+    do {
+        if CommandLine.arguments.count == 2 { try blindBattery() }
+        else if Array(CommandLine.arguments.dropFirst(2)) == ["--screen"] { try blindScreen() }
+        else { throw Failure("Укажите --screen или запустите без параметров.") }
+        exit(0)
+    }
+    catch { print(error); exit(1) }
+}
 if entry == "--lab" || entry == "--lab-ui-check" {
     MainActor.assumeIsolated {
         let app = NSApplication.shared

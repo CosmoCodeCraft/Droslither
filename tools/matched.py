@@ -3,6 +3,21 @@ import sys,json
 from collections import defaultdict
 from lab_report import trials,protocol
 
+REFERENCE=dict(foodType='LC10a',threatType='LPLC2',flowType='T4a',turnType='DNa12',escapeType='DNp01',
+               foodHz=104,threatHz=125,flowHz=35,turnGain=0.07,escapeGain=0.04,boostOnHz=18,boostOffHz=9,
+               mouseInset=15,headSearchRadius=0.2)
+
+def reference(c, neural):
+    if neural!=REFERENCE:
+        raise ValueError("Non-reference neural settings")
+    for key,value in dict(body="snake",brake="none",decoder="bearing",input="periodic",
+                          delayMs=60,size=1,maxTurn=3.2,stimulusSpeed=3,perturb="none").items():
+        if c.get(key)!=value:
+            raise ValueError("Modified "+key)
+    if any(c.get(k) for k in ("silence","shared","openLoop","pulseMs","gapMs","isolated",
+                              "visual","alternate","retina","coherent","spread","straight")):
+        raise ValueError("Modified experimental protocol")
+
 def matched(files):
     runs=defaultdict(dict)
     battery=set()
@@ -11,6 +26,7 @@ def matched(files):
     for f in files:
         for row,_ in trials(f):
             c=row["config"]
+            reference(c,row["neuralConfig"])
             profile=c["dynamics"]
             if c["openLoop"] or profile not in ("legacy","exact"):
                 raise ValueError("Expected closed-loop legacy/exact pairs")

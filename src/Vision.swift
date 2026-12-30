@@ -65,6 +65,10 @@ final class Vision: @unchecked Sendable {
         let head: SIMD2<Float>
         let world: WorldFrame
         let playerXY: SIMD2<Float>?
+        let sequence,player: Int?
+        let proof: UInt32?
+        let zoom: [Float]?
+        let response: Drive
     }
 
     private var prior: Observation?
@@ -161,7 +165,7 @@ final class Vision: @unchecked Sendable {
             let forward = SIMD2(cos(heading), sin(heading))
             let head = (SIMD2(direct.value.pose[0]-camera[0], direct.value.pose[1]-camera[1]) * camera[2]
                        + source * 0.5) * factors
-            let scale = max(3.8, bodyWidth ?? 28 * camera[2] * factors.min())
+            let scale = max(3.8, direct.value.playerWidth! * camera[2] * factors.min())
             guard head.x >= 0, head.y >= 0, head.x < dimensions.x, head.y < dimensions.y,
                   let world = direct.value.project(head: head, forward: forward, scale: scale,
                                                    width: width, height: height, setting: settings) else {
@@ -367,7 +371,9 @@ final class Vision: @unchecked Sendable {
         let observationTime = direct?.time ?? time
         let size = CGSize(width: width, height: height)
         let old = prior.flatMap {
-            observationTime > $0.time && observationTime - $0.time < 0.17 && $0.size == size ? $0 : nil
+            observationTime > $0.time && observationTime - $0.time < 0.17 && $0.size == size &&
+            $0.proof == direct?.value.proof && $0.player == direct?.value.player &&
+            $0.zoom == direct.map { Array($0.value.camera[2...4]) } ? $0 : nil
         }
         var drive = Drive()
         var food = FoodStimulus()
@@ -383,13 +389,13 @@ final class Vision: @unchecked Sendable {
             } else {
                 motion = old.flatMap { cameraShift(before: $0.world.food, now: world.food, scale: scale) }
             }
-            prior = Observation(time: observationTime, size: size, head: head, world: world, playerXY: playerXY)
+
             let pose = SensoryPose(head: head, forward: direction, scale: scale, fieldSide: Float(min(width, height)))
             food = encodeFood(world.food, pose: pose, sensitivity: settings.foodSensitivity)
             drive.food = food.input
             let interval = old.map { Float(observationTime - $0.time) }
             foreign = encodeThreat(world.foreign.sectors, prior: old?.world.foreign.sectors ?? [],
-                pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "body", confidence: 0.90)
+                pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "body", confidence: 0.90,owners:world.foreign.owners,priorOwners:old?.world.foreign.owners ?? [])
             boundary = encodeThreat(world.boundary.sectors, prior: old?.world.boundary.sectors ?? [],
                 pose: pose, previousHead: old?.head, elapsed: interval, cameraShift: motion, kind: "boundary", confidence: 0.97)
             uncertain = encodeThreat(world.foreign.uncertainSectors, prior: old?.world.foreign.uncertainSectors ?? [],
@@ -402,10 +408,15 @@ final class Vision: @unchecked Sendable {
             looming = one - (one - foreign.dynamicInput) * (one - simd_max(boundary.dynamicInput, provisional.dynamicInput)) * (one - uncertain.dynamicInput)
             drive.threat = combineThreat(staticInput: proximity, looming: looming)
             if let motion, let interval {
-                let lateral = direction.x * motion.y - direction.y * motion.x
-                let intensity = min(0.64, simd_length(motion) / max(5, scale) * min(2, 0.037 / interval))
-                let pan = min(1, max(-1, lateral / max(2, scale * 0.52)))
-                drive.flow = SIMD2(0.5 - pan * 0.5, 0.5 + pan * 0.5) * intensity
+                drive.flow = motionDrive(motion,direction,scale,interval)
+            }
+            if let direct, let prior, prior.sequence == direct.value.seq, prior.proof == direct.value.proof,
+               prior.player == direct.value.player, prior.time == direct.time {
+                drive = prior.response
+            } else {
+                prior = Observation(time:observationTime,size:size,head:head,world:world,playerXY:playerXY,
+                    sequence:direct?.value.seq,player:direct?.value.player,proof:direct?.value.proof,
+                    zoom:direct.map { Array($0.value.camera[2...4]) },response:drive)
             }
         } else {
             prior = nil
@@ -574,7 +585,7 @@ func visionProbe() throws {
     let proof: UInt32 = 0xDC3BA8
     let snapshot = SafariSnapshot(seq: 1, player: 1, pose: [960, 1000, 0.3],
         camera: [960, 1000, 1, Float(width), Float(height), 1000], food: [[1000,1000,5]],
-        prey: [], snakes: [], proof: proof)
+        prey: [], snakes: [], proof: proof,ids:[],widths:[],playerWidth:29,radius:1000)
     let received = TimedWorld(value: snapshot, time: 2)
     guard directVision.analyze(image, time: 2, direct: received)?.head == nil else {
         throw Failure("Unverified browser tab supplied a motor pose.")
