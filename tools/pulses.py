@@ -14,7 +14,9 @@ for filename in sys.argv[1:]:
         for name in ("LPLC1","CB2102","CB2712","DNp09","DNp71","DNp03","DNa02"):
             print(name,round(peak(name),1),end=' ')
         size = c['pulseMs']//20 or len(rows)
-        for start in range(0,len(rows),size*2):
+        gap=c.get('gapMs',0)//20 or size
+        for start in range(0,len(rows),size+gap):
+            if not rows[start]['stimulusOn']: continue
             segment=rows[start:start+size]
             def onset(key):
                 return next(((j+1)*20 for j,x in enumerate(segment) if abs(x[key])>=0.16),'-')

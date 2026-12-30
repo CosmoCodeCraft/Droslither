@@ -21,29 +21,33 @@ def trials(filename):
         raise ValueError(f"{filename}: incomplete final trial")
 
 def mode(c):
-    return "+".join(x for x in ("visual" if c["visual"] else "reference",
+    return "+".join(x for x in (c.get("dynamics","legacy"),c.get("input","periodic"),"edges" if c.get("coherent") else "", "visual" if c["visual"] else "reference",
         "spread" if c["spread"] else "", "retina" if c.get("retina") else "",
         c.get("body","snake"),c.get("decoder","bearing"),c.get("brake","none"),
         "isolated" if c.get("isolated") else "") if x)
+
+def protocol(r, pair=False):
+    """Include future fields by default. Only dynamics differs within a pair."""
+    c = dict(r["config"])
+    if pair:
+        c.pop("dynamics", None)
+    if not r.get("neuralConfig"):
+        raise ValueError("Missing neural settings")
+    return json.dumps([r.get("schema",8),c,r["neuralConfig"]], sort_keys=True, separators=(",",":"))
 
 def report(files):
     groups = defaultdict(list)
     for file in files:
         for r, _ in trials(file):
-            c = r["config"]
-            groups[(c["seed"],c["openLoop"],mode(c),c["delayMs"])].append(r)
-    print("seed open mode delay n collisions mean_ms collected silent_pct active_small_pct correct/eligible onset_ms median_x collisions_by_scene")
-    for k,rows in groups.items():
-        m = [r["metrics"] for r in rows]
-        total = sum(t["samples"] for t in m)
-        small = sum(t["cancellations"] for t in m)
-        silent = sum(t["silent"] for t in m)
-        correct = sum(t.get("firstSide") == t["expectedSide"] for t in m if "expectedSide" in t)
-        eligible = sum("expectedSide" in t for t in m)
-        latencies = [t["correctOnsetMs"] for t in m if "correctOnsetMs" in t]
-        hits = [r["config"]["scene"]+("-" if r["config"]["mirror"] else "+") for r in rows if "collision" in r]
-        print(*k, len(rows),len(hits),round(mean(r["elapsedMs"] for r in rows)),
-              sum(r["collected"] for r in rows),round(100*silent/total,1),round(100*small/total,1),
-              f"{correct}/{eligible}",median(latencies) if latencies else "-",round(median(r["simulationPerWallSecond"] for r in rows),2),",".join(hits))
+            groups[protocol(r)].append(r)
+    for key,rows in groups.items():
+        r=rows[0]
+        ms=sum(x["elapsedMs"] for x in rows)
+        n=sum(x["metrics"]["samples"] for x in rows)
+        print(json.dumps(dict(protocol=json.loads(key),runs=len(rows),
+            contacts=sum("collision" in x for x in rows),mean_ms=ms/len(rows),
+            pickups_per_s=1000*sum(x["collected"] for x in rows)/ms,
+            silent_fraction=sum(x["metrics"]["silent"] for x in rows)/n,
+            median_compute_ratio=median(x["simulationPerWallSecond"] for x in rows))))
 if __name__ == "__main__":
     report(sys.argv[1:])

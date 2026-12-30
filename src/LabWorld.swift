@@ -28,14 +28,21 @@ enum LabScene: String, CaseIterable, Codable {
 
 struct LabConfig: Codable {
     var scene = LabScene.trail
+    var dynamics = "legacy"
+    var input = "periodic"
     var visual = false
     var retina = false
+    var coherent = false
+    var straight = false
     var spread = false
     var body = LabBody.snake
     var decoder = LabDecoder.bearing
     var brake = LabBrake.none
     var pulseMs = 0
     var isolated = false
+    var gapMs = 0
+    var perturb = "none"
+    var alternate = false
     var openLoop = false
     var mirror = false
     var seed = 1
@@ -51,7 +58,10 @@ struct LabConfig: Codable {
     var side: Float { mirror ? -1 : 1 }
 
     func validate() throws {
-        guard body == .walk || brake == .none, (0...60000).contains(pulseMs), pulseMs.isMultiple(of:20),
+        guard (!straight || openLoop), (0...60000).contains(gapMs), gapMs.isMultiple(of:20),
+              ["none","g","spikes"].contains(perturb),
+              (gapMs == 0 && perturb == "none" && !alternate || openLoop && pulseMs > 0),
+              body == .walk || brake == .none, (0...60000).contains(pulseMs), pulseMs.isMultiple(of:20),
               pulseMs == 0 || openLoop, !isolated || pulseMs > 0,
               (0...1_000_000).contains(seed), (20...60000).contains(durationMs),
               (20...60000).contains(exposureMs), (0...500).contains(delayMs),
@@ -61,6 +71,15 @@ struct LabConfig: Codable {
               (0.25...4).contains(size), (0...12).contains(stimulusSpeed) else {
             throw Failure("Проверьте диапазоны параметров. Время задаётся с шагом 20 мс.")
         }
+        guard ["legacy","exact","scale"].contains(dynamics),
+              ["periodic","random","additive","additive-random"].contains(input),
+              !(input.contains("random") && spread),
+              !(input.contains("additive") && dynamics != "exact") else {
+            throw Failure("Проверьте совместимость динамики и стимуляции.")
+        }
+        #if !LAB_DYNAMICS
+        guard dynamics == "legacy" && input == "periodic" else { throw Failure("Обновите локальный модуль Metal.") }
+        #endif
         #if !LAB_PHASE
         if spread { throw Failure("В локальной сборке нет поддержки распределения фаз.") }
         #endif
@@ -158,6 +177,11 @@ struct LabPlant {
             if actualSpeed < 0.01 { stoppedMs += 20 }
             position += forward * (actualSpeed*dt)
         }
+        if config.openLoop && config.straight {
+            actualSpeed = config.speed
+            position.x += actualSpeed*dt
+            travelled += actualSpeed*dt
+        }
         elapsed += 20
         for i in discs.indices {
             discs[i].center += discs[i].velocity*dt
@@ -205,7 +229,7 @@ struct LabEye {
         if c.retina {
             let visible = LabRetina.project(plant,previous:prior)
             prior = visible
-            return LabInput(drive: Self.optical(visible), patches:visible)
+            return LabInput(drive: Self.optical(visible,coherent:c.coherent), patches:visible)
         }
         let pose = SensoryPose(head:p*16,forward:plant.forward,scale:16,fieldSide:480)
         var food = [FoodParticle](), surfaces = [Vec]()
@@ -249,7 +273,7 @@ struct LabEye {
             }
         }
         defer { prior = patches; oldHead = pose.head; oldSurfaces = surfaces }
-        if c.visual { return LabInput(drive: Self.optical(patches), patches:patches) }
+        if c.visual { return LabInput(drive: Self.optical(patches,coherent:c.coherent), patches:patches) }
         let f = encodeFood(food,pose:pose,sensitivity:sensitivity)
         let t = encodeThreat(surfaces,prior:oldSurfaces,pose:pose,previousHead:oldHead,
             elapsed:LabPlant.dt,cameraShift:.zero,kind:plant.wallNormal == nil ? "body" : "boundary",confidence:0.95)
@@ -258,7 +282,7 @@ struct LabEye {
 
     // Experimental bilateral proxies. Direction of stimulus motion is logged,
     // never interpreted as a preferred motor direction or a T4/T5 subtype.
-    static func optical(_ patches: [OpticalPatch]) -> Drive {
+    static func optical(_ patches: [OpticalPatch], coherent:Bool = false) -> Drive {
         var small = Vec.zero, expansion = Vec.zero
         for item in patches {
             let lateral = sin(item.angle)
@@ -272,7 +296,13 @@ struct LabEye {
             let frontal = 0.5+0.5*cos(item.angle)
             small += sides * (selective * item.contrast * frontal)
             let increase = max(0,item.expansion ?? 0)
-            let looming = (1-exp(-increase)) * min(1,size/0.30) * item.contrast
+            // Test bilateral edge divergence against image translation.
+            // Weight by visible support. This cannot identify object identity.
+            let width = item.span ?? size
+            let radial = increase*width*0.5
+            let edgeSupport = min(1,max(0,1-abs(item.slip ?? 0)/max(radial,0.0001)))
+            let support = sin(min(Float.pi,width)*0.5)*edgeSupport
+            let looming = (coherent ? support : 1) * (1-exp(-increase)) * min(1,size/0.30) * item.contrast
             expansion = simd_max(expansion,sides*looming)
         }
         return Drive(food:Vec(1-exp(-small.x),1-exp(-small.y)),threat:expansion)

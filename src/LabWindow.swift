@@ -97,6 +97,9 @@ final class LabWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let plot = ResearchPlot()
     private let scene = NSPopUpButton(), mode = NSPopUpButton()
     private let body = NSPopUpButton(), decoder = NSPopUpButton()
+    private let profile = NSPopUpButton(), stimulus = NSPopUpButton(), inspect = NSPopUpButton()
+    private let detail = NSTextField(labelWithString:"Выберите группу · значения слева / справа")
+    private var selectedTrace: LabTrace?
     private let save = NSButton(title:"Сохранить опыт…",target:nil,action:nil)
     private var completed: LabSummary?
     private let openLoop = NSButton(checkboxWithTitle:"Разомкнутый контур",target:nil,action:nil)
@@ -132,8 +135,15 @@ final class LabWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         save.target = self; save.action = #selector(exportResult)
         let dynamics = Dashboard.row([body,decoder,NSView(),save])
         mode.addItems(withTitles:["Исходный кодировщик","Зрительные признаки","Исходный · разные фазы","Зрение · разные фазы","Панорама 2,5D","Панорама · разные фазы"])
-        if inspectRun { mode.selectItem(at:4) }
-        for control in [scene,mode,body,decoder,openLoop,mirror,reset] as [NSControl] {
+        mode.addItems(withTitles:["Края · опыт","Панорама · края"])
+        profile.addItems(withTitles:["Динамика 0.8","Интеграция · опыт","Только масштаб · опыт"])
+        stimulus.addItems(withTitles:["Ритм","Случайные импульсы","Добавка к напряжению","Случайная добавка"])
+        inspect.addItems(withTitles:["LC10a","LPLC2","DNa12","DNp01","DNa01","DNa02","DNg13","DNp09"])
+        detail.font = .monospacedDigitSystemFont(ofSize:12,weight:.medium)
+        inspect.target = self; inspect.action = #selector(refreshDetail)
+        let protocolRow = Dashboard.row([profile,stimulus,inspect,NSView()])
+        if inspectRun { mode.selectItem(at:4); profile.selectItem(at:1) }
+        for control in [profile,stimulus,scene,mode,body,decoder,openLoop,mirror,reset] as [NSControl] {
             control.target = self; control.action = #selector(restart)
         }
         play.target = self; play.action = #selector(toggle)
@@ -162,7 +172,7 @@ final class LabWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let legend = NSTextField(labelWithString:"ш — ширина тела · белый — курс, розовый — команда · край поля зрения — стимулы, оранжевый — расширение · шаг 20 мс")
         legend.font = .systemFont(ofSize:12)
         for label in [status,rates] { label.font = .monospacedDigitSystemFont(ofSize:13,weight:.medium) }
-        let children: [NSView] = [actions,dynamics,parameters,status,views,legend,rates,plot]
+        let children: [NSView] = [actions,dynamics,protocolRow,parameters,status,views,legend,rates,detail,plot]
         let layout = Dashboard.column(children,spacing:8)
         layout.edgeInsets = NSEdgeInsets(top:14,left:16,bottom:12,right:16)
         for v in children { v.widthAnchor.constraint(equalTo:layout.widthAnchor,constant:-32).isActive = true }
@@ -208,9 +218,23 @@ final class LabWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    @objc private func refreshDetail() {
+        guard let t = selectedTrace, let name = inspect.titleOfSelectedItem,
+              let d = t.state[name], let rates = t.populationsHz[name] else {
+            detail.stringValue = "Нет данных"
+            return
+        }
+        var label = String(format:"%@ · %.1f/%.1f Гц   Импульсы %.0f/%.0f за 20 мс   V %.1f/%.1f мВ   g %.1f/%.1f мВ",name,rates[0],rates[1],d[0],d[6],d[3],d[9],d[4],d[10])
+        if let i = groupNames.prefix(2).firstIndex(of:name) {
+            label += String(format:"   Запрос %.1f/%.1f → %.1f/%.1f Гц",t.requestedHz[i].x,t.requestedHz[i].y,t.appliedHz[i].x,t.appliedHz[i].y)
+        }
+        detail.stringValue = label
+    }
+
     @objc private func restart() {
         guard let simulation else { return }
         active = false; generation += 1
+        selectedTrace = nil; refreshDetail()
         completed = nil; save.isEnabled = false
         play.title = "Старт"; play.isEnabled = false
         model.resetActivity(); model.setPhase("Ожидание")
@@ -222,8 +246,11 @@ final class LabWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         c.scene = LabScene.allCases[scene.indexOfSelectedItem]
         c.openLoop = openLoop.state == .on; c.mirror = mirror.state == .on
         let selection = mode.indexOfSelectedItem
-        c.retina = selection >= 4
-        c.visual = c.retina || selection == 1 || selection == 3
+        c.dynamics = ["legacy","exact","scale"][profile.indexOfSelectedItem]
+        c.input = ["periodic","random","additive","additive-random"][stimulus.indexOfSelectedItem]
+        c.coherent = selection >= 6
+        c.retina = [4,5,7].contains(selection)
+        c.visual = c.coherent || c.retina || selection == 1 || selection == 3
         c.spread = [2,3,5].contains(selection)
         c.body = body.indexOfSelectedItem == 1 ? .walk : .snake
         c.brake = c.body == .walk ? .dnp09 : .none
@@ -259,7 +286,7 @@ final class LabWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func toggle() {
         guard play.isEnabled else { return }
-        active.toggle()
+        active.toggle(); refreshDetail()
         play.title = active ? "Пауза" : "Продолжить"
         model.setPhase(active ? "Эксперимент" : "Пауза")
     }
@@ -289,7 +316,9 @@ final class LabWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let groups = [t.measuredHz[0],t.measuredHz[1],t.turnHz,t.escapeHz]
         let values: [Double?] = groups.map { Double($0.y-$0.x) } + [Double(t.steering)]
         plot.samples.append(ResearchSample(time:Double(t.ms)/1000,values:values,engaged:!p.config.openLoop,worldFresh:t.boostRequested))
-        if t.ms % 100 == 0 || p.done {
+        selectedTrace = t
+        if t.ms % 100 == 0 || p.done || !active {
+            refreshDetail()
             let state = p.collision == "wall" ? "Контакт с границей" : p.collision != nil ? "Столкновение" : p.done ? "Завершено" : "Опыт"
             status.stringValue = String(format:"%@ · %d мс   Собрано %d   Курс %.2f рад   Поворот %+.2f   %.2f ш/с   Metal %.1f мс",state,t.ms,t.collected,t.headingAfter,t.steering,t.actualSpeed,t.metalMs)
             rates.stringValue = zip(groupNames,groups).map {

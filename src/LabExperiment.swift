@@ -44,6 +44,7 @@ struct LabTrace: Encodable {
     let obstacleEvidence: [ObstacleStimulus]
     let sensory: [OpticalPatch]
     let requestedHz, appliedHz, measuredHz: [Vec]
+    let state: [String:[Float]]
     let populationsHz: [String:[Float]]
     let turnHz, escapeHz: Vec
     let steering, bearing, headingBefore, headingAfter: Float
@@ -54,6 +55,7 @@ struct LabTrace: Encodable {
 }
 
 struct LabSummary: Encodable {
+    let schema = 9
     let trial: Int
     let config: LabConfig
     let neuralConfig: Settings
@@ -111,6 +113,7 @@ final class LabExperiment: @unchecked Sendable {
 
     func reset(_ config: LabConfig) throws {
         try config.validate()
+        brain.configureLab(config)
         brain.reset()
         eye = LabEye()
         plant = LabPlant(config)
@@ -126,8 +129,10 @@ final class LabExperiment: @unchecked Sendable {
     func step(render: Bool) throws -> LabFrame {
         let start = monotonic()
         let c = plant.config
-        let on = plant.elapsed < c.exposureMs && (c.pulseMs == 0 || (plant.elapsed/c.pulseMs).isMultiple(of:2))
-        let isolated = c.isolated && on && plant.elapsed > 0 && plant.elapsed % c.pulseMs == 0
+        let period = max(1,c.pulseMs + (c.gapMs == 0 ? c.pulseMs : c.gapMs))
+        let on = plant.elapsed < c.exposureMs && (c.pulseMs == 0 || plant.elapsed % period < c.pulseMs)
+        let isolated = c.isolated && on && plant.elapsed > 0 && plant.elapsed % period == 0
+        if c.perturb != "none" && !on { brain.interruptFeedback(c.perturb) }
         if isolated {
             // Open-loop ablation only. No refresh or periodic reset in live control.
             brain.reset()
@@ -135,7 +140,12 @@ final class LabExperiment: @unchecked Sendable {
             previousCursor = nil
         }
         if !on { eye = LabEye() }
-        let sample = on ? eye.sample(plant,sensitivity:brain.settings.perception?.foodSensitivity ?? 1.45) : LabInput()
+        var observer = plant
+        if c.alternate && (plant.elapsed / period) % 2 == 1 {
+            for i in observer.discs.indices { observer.discs[i].center.y *= -1 }
+            if let n = observer.wallNormal { observer.wallNormal = Vec(n.x,-n.y) }
+        }
+        let sample = on ? eye.sample(observer,sensitivity:brain.settings.perception?.foodSensitivity ?? 1.45) : LabInput()
         guard let r = brain.step(sample.drive, render:render, fixedSteps:20, spreadOnset:c.spread)
         else { throw Failure("Ошибка вычисления модели Metal.") }
         let scene = VisionReading(head:Vec(320,240),forward:plant.forward,tracked:false,poseTime:0,
@@ -160,7 +170,7 @@ final class LabExperiment: @unchecked Sendable {
             actualSpeed:plant.actualSpeed,clearanceSoFar:plant.clearance,obstacleEvidence:sample.obstacles,
             sensory:sample.patches,
             requestedHz:r.requestedRates,appliedHz:r.appliedRates,measuredHz:r.sensoryRates,
-            populationsHz:groups,turnHz:r.turnRate,escapeHz:r.escapeRate,
+            state:brain.diagnostics(rows),populationsHz:groups,turnHz:r.turnRate,escapeHz:r.escapeRate,
             steering:r.angle,bearing:atan2(aim.y,aim.x),headingBefore:heading,headingAfter:plant.heading,
             boostRequested:r.boost,position:plant.position,collected:plant.collected,metalMs:r.metalMilliseconds)
         if keepCollision {
@@ -207,9 +217,11 @@ func labBatch(_ args: [String]) throws {
         case "--modes":
             let raw: String = try argument()
             modes = raw.components(separatedBy:",")
-            guard modes.allSatisfy({["reference","visual","spread","visual-spread","retina","retina-spread"].contains($0)}) else {
+            guard modes.allSatisfy({["reference","visual","spread","visual-spread","retina","retina-spread","edges","retina-edges"].contains($0)}) else {
                 throw Failure("Unknown experimental mode")
             }
+        case "--dynamics": base.dynamics = try argument()
+        case "--input": base.input = try argument()
         case "--seed": base.seed = try argument()
         case "--trials": trials = try argument()
         case "--duration": base.durationMs = try argument()
@@ -230,8 +242,12 @@ func labBatch(_ args: [String]) throws {
             guard let decoder = LabDecoder(rawValue:try argument()) else { throw Failure("Unknown decoder") }
             base.decoder = decoder
         case "--no-brake": suppressBrake = true
+        case "--gap": base.gapMs = try argument()
+        case "--interrupt": base.perturb = try argument()
+        case "--alternate": base.alternate = true
         case "--pulse": base.pulseMs = try argument()
         case "--isolated": base.isolated = true
+        case "--straight": base.straight = true; base.openLoop = true
         case "--open": base.openLoop = true
         case "--pairs": both = true
         case "--trace": trace = true
@@ -255,7 +271,8 @@ func labBatch(_ args: [String]) throws {
                     var c = base
                     c.seed += i; c.scene = scene; c.mirror = mirror
                     c.retina = name.hasPrefix("retina")
-                    c.visual = c.retina || name.hasPrefix("visual")
+                    c.coherent = name.hasSuffix("edges")
+                    c.visual = c.coherent || c.retina || name.hasPrefix("visual")
                     c.spread = name.hasSuffix("spread")
                     try lab.reset(c)
                     while !lab.plant.done {

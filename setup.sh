@@ -119,6 +119,7 @@ if [[ -s "$cache/annotations-783.tsv" ]]; then
   python3 src/lab_rows.py "$cache/flywire.bin" "$cache/annotations-783.tsv" "$app/Resources/lab-rows.json"
 fi
 features=()
+if grep -q 'dr_profile' "$bridge/BrainBridge.h"; then features+=(-D LAB_DYNAMICS); fi
 if grep -q 'droslither_spread_phase' "$bridge/BrainBridge.h"; then features+=(-D LAB_PHASE); fi
 cp src/Info.plist "$app/Info.plist"
 cp src/SafariWorld.js "$app/Resources/"
@@ -127,7 +128,7 @@ cp "$cache/flywire.json" "$app/Resources/flywire.json"
 cp -c "$cache/flywire.bin" "$cache/points.bin" "$app/Resources/"
 printf 'Build UTC: %s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" > "$app/Resources/DroslitherBuild.txt"
 clang -x c -std=c11 -O3 -mmacosx-version-min=15.0 -I "$flysim/src" -c "$bridge/BrainBridge.c" -o "$staging/build/flysim.o"
-python3 "$bridge/prepare_metal.py" "$flysim/src/flysim_metal.m" "$staging/build/metal.m"
+python3 "$bridge/prepare_metal.py" "$flysim/src/flysim_metal.m" "$staging/build/metal.m" "$project/src/Neuron.metal"
 clang -x objective-c -O3 -mmacosx-version-min=15.0 -fobjc-arc -I "$flysim/src" -c "$staging/build/metal.m" -o "$staging/build/metal.o"
 swiftc ${features[@]+"${features[@]}"} -swift-version 5 -target arm64-apple-macosx15.0 -O -module-cache-path "$cache/build/swift" \
   -Xcc -I -Xcc "$flysim/src" -import-objc-header "$bridge/BrainBridge.h" src/*.swift \

@@ -124,6 +124,54 @@ final class Brain: @unchecked Sendable {
 
     deinit { if let sim { flysim_close(sim) } }
 
+    func diagnostics(_ groups:[String:[[UInt32]]]) -> [String:[Float]] {
+        var out = [String:[Float]]()
+        #if LAB_DYNAMICS
+        guard let sim, let d = dr_counts(sim), let v = dr_field(sim,0),
+            let g = dr_field(sim,1), let r = dr_field(sim,2) else { return out }
+        var total = 0, driven = 0
+        for i in 0..<Int(metadata.neurons) {
+            total += Int(d[i*4]); driven += Int(d[i*4+3])
+        }
+        out["network"] = [Float(total),Float(driven)]
+        for name in ["LC10a","LPLC2","DNa12","DNp01","DNa01","DNa02","DNg13","DNp09"] {
+            guard let pair = groups[name] else { continue }
+            var values = [Float]()
+            for rows in pair {
+                var spikes:UInt32=0, events:UInt32=0, first:UInt32=0
+                var volts:Float=0, syn:Float=0, refractory:Float=0
+                for raw in rows {
+                    let i = Int(raw)
+                    spikes += d[4*i]; events += d[4*i+1]
+                    let t = d[4*i+2]
+                    if t > 0 && (first == 0 || t < first) { first = t }
+                    volts += v[i]; syn += g[i]; refractory += max(0,r[i])*1000
+                }
+                let n = Float(rows.count)
+                values += [Float(spikes),Float(events),Float(first),volts/n,syn/n,refractory/n]
+            }
+            out[name] = values
+        }
+        #endif
+        return out
+    }
+
+    func interruptFeedback(_ code:String) {
+        #if LAB_DYNAMICS
+        dr_ablate(sim,code == "g" ? 1 : 2)
+        #endif
+    }
+
+    func configureLab(_ config: LabConfig) {
+        #if LAB_DYNAMICS
+        var flags: UInt32 = config.dynamics == "exact" ? 1 : 0
+        if config.dynamics == "scale" { flags |= 16 }
+        if config.input.contains("random") { flags |= 2 }
+        if config.input.contains("additive") { flags |= 4 }
+        dr_profile(sim, flags, UInt32(config.seed))
+        #endif
+    }
+
     func reset() {
         if let sim { droslither_reset(sim) }
         applied = Array(repeating: .zero, count: 3)

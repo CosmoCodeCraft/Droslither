@@ -1,0 +1,92 @@
+[
+  {
+    "scene": "trail",
+    "n": 8,
+    "legacy": {
+      "mean_ms": 3200.0,
+      "distance": 14.4,
+      "silent_pct": 74.84,
+      "pickups": 27,
+      "per_second": 1.055
+    },
+    "exact": {
+      "mean_ms": 3200.0,
+      "distance": 14.4,
+      "silent_pct": 0.62,
+      "pickups": 55,
+      "per_second": 2.148
+    }
+  },
+  {
+    "scene": "frontal",
+    "n": 4,
+    "legacy": {
+      "mean_ms": 1010.0,
+      "distance": 4.52,
+      "silent_pct": 42.57,
+      "contacts": 4
+    },
+    "exact": {
+      "mean_ms": 3200.0,
+      "distance": 14.4,
+      "silent_pct": 36.25,
+      "contacts": 0
+    },
+    "legacy_only_hits": 4,
+    "exact_only_hits": 0
+  },
+  {
+    "scene": "flank",
+    "n": 8,
+    "legacy": {
+      "mean_ms": 2665.0,
+      "distance": 12.38,
+      "silent_pct": 67.82,
+      "contacts": 2
+    },
+    "exact": {
+      "mean_ms": 3200.0,
+      "distance": 14.4,
+      "silent_pct": 35.08,
+      "contacts": 0
+    },
+    "legacy_only_hits": 2,
+    "exact_only_hits": 0
+  },
+  {
+    "scene": "crossing",
+    "n": 8,
+    "legacy": {
+      "mean_ms": 2135.0,
+      "distance": 9.93,
+      "silent_pct": 74.47,
+      "contacts": 4
+    },
+    "exact": {
+      "mean_ms": 2960.0,
+      "distance": 13.56,
+      "silent_pct": 39.44,
+      "contacts": 1
+    },
+    "legacy_only_hits": 4,
+    "exact_only_hits": 1
+  },
+  {
+    "scene": "wall",
+    "n": 8,
+    "legacy": {
+      "mean_ms": 2412.5,
+      "distance": 10.88,
+      "silent_pct": 42.49,
+      "contacts": 3
+    },
+    "exact": {
+      "mean_ms": 2650.0,
+      "distance": 11.81,
+      "silent_pct": 13.3,
+      "contacts": 2
+    },
+    "legacy_only_hits": 1,
+    "exact_only_hits": 0
+  }
+]
