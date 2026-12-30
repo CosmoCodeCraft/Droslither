@@ -6,16 +6,27 @@ import CoreVideo
 struct RoundContinuation {
     let token: UUID
     let proof: UInt32
+    let endedPlayer: Int
     let deadline: Double
     var sent = false
     var acknowledged = false
     var missingSince: Double?
     mutating func clearButtonEvidence() { previous = nil }
     private var previous: (CGPoint, Int)?
-    init(token: UUID, proof: UInt32, now: Double) {
+    init(token: UUID, proof: UInt32, endedPlayer: Int, now: Double) {
         self.token = token
         self.proof = proof
+        self.endedPlayer = endedPlayer
         deadline = now + 9
+    }
+
+    static func confirmsDeath(proof: UInt32?, expectedProof: UInt32?, endedPlayer: Int?, expectedPlayer: Int?) -> Bool {
+        guard let expectedProof, let expectedPlayer else { return false }
+        return proof == expectedProof && endedPlayer == expectedPlayer
+    }
+
+    func acceptsNewPlayer(_ world: SafariSnapshot) -> Bool {
+        sent && acknowledged && world.valid && world.proof == proof && world.player != endedPlayer
     }
 
     mutating func confirm(_ rect: [Float]?, frame: CapturedFrame, target: Target,

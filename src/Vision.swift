@@ -598,6 +598,26 @@ func visionProbe() throws {
     let snapshot = SafariSnapshot(seq: 1, player: 1, pose: [960, 1000, 0.3],
         camera: [960, 1000, 1, Float(width), Float(height), 1000], food: [[1000,1000,5]],
         prey: [], snakes: [], proof: proof,ids:[],widths:[],playerWidth:29,radius:1000)
+    let decoder = JSONDecoder()
+    let base = """
+        {"seq":1,"player":1,"pose":[0,0,0],"camera":[0,0,1,640,480,1000],
+         "food":[],"prey":[],"snakes":[],"ids":[],"widths":[],"playerWidth":29,"radius":980}
+        """
+    let legacy = try decoder.decode(Float.self,from:Data("3.141592653589793".utf8))
+    guard legacy > Float.pi else { throw Failure("Expected legacy JSON pi rejection.") }
+    for value in [Double.pi, -Double.pi, Double.pi.nextDown, Double.pi.nextUp,
+                  -Double.pi.nextDown, -Double.pi.nextUp, Double(legacy), -Double(legacy), 3 * Double.pi] {
+        let json = String(base.dropLast()) + ",\"aim\":\(value)}"
+        let decoded = try decoder.decode(SafariSnapshot.self,from:Data(json.utf8))
+        guard decoded.valid, let angle = decoded.aim, abs(cos(angle)+1)<0.00001 else {
+            throw Failure("Circular diagnostic aim rejected legitimate coordinates.")
+        }
+    }
+    let malformed = String(base.dropLast()) + ",\"aim\":\"bad\"}"
+    for json in [base,malformed] {
+        let decoded = try decoder.decode(SafariSnapshot.self,from:Data(json.utf8))
+        guard decoded.valid, decoded.aim == nil else { throw Failure("Optional diagnostic aim blocked geometry.") }
+    }
     let received = TimedWorld(value: snapshot, time: 2)
     guard directVision.analyze(image, time: 2, direct: received)?.head == nil else {
         throw Failure("Unverified browser tab supplied a motor pose.")
@@ -629,7 +649,7 @@ func visionProbe() throws {
         throw Failure("Same-session observation recovery accepted stale or mismatched evidence.")
     }
     print("Observation recovery: fresh same-session frames pass. Stale and mismatched frames fail.")
-    var round = RoundContinuation(token: UUID(), proof: proof, now: 2)
+    var round = RoundContinuation(token: UUID(), proof: proof, endedPlayer:1, now: 2)
     func verifiedPoint(_ id: Int, _ at: Double = 2.01) -> CGPoint? {
         round.confirm([0.5,0.5,0.20,0.1], frame: CapturedFrame(pixels:image,time:2,id:id),
                       target:target,now:at,sentAt:2)
@@ -642,6 +662,13 @@ func visionProbe() throws {
           verifiedPoint(5) == CGPoint(x:rect.midX,y:rect.midY), verifiedPoint(6) == nil else {
         throw Failure("Restart evidence must use two fresh distinct frames, one click and signed coordinates.")
     }
+    guard RoundContinuation.confirmsDeath(proof:proof,expectedProof:proof,endedPlayer:1,expectedPlayer:1),
+          !RoundContinuation.confirmsDeath(proof:proof+1,expectedProof:proof,endedPlayer:1,expectedPlayer:1),
+          !RoundContinuation.confirmsDeath(proof:proof,expectedProof:proof,endedPlayer:nil,expectedPlayer:1),
+          !round.acceptsNewPlayer(wrongPlayer) else { throw Failure("Death or click acknowledgement gate failed.") }
+    round.acknowledged = true
+    guard !round.acceptsNewPlayer(snapshot), !round.acceptsNewPlayer(wrongTab),
+          round.acceptsNewPlayer(wrongPlayer) else { throw Failure("New round identity gate failed.") }
     directVision.setHUD([[0.25,0.25,0.5,0.5]])
     guard directVision.analyze(image,time:2,direct:received)?.hud.count == 1 else { throw Failure("HUD cache did not update.") }
     print("Restart proof: missing, stale, duplicate and replay rejected. HUD updated.")

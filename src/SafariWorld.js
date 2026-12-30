@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   if (!/^(www\.)?slither\.(io|com)$/.test(location.hostname)) throw Error("Open the Slither game tab");
-  let ws, retries = 0;
+  let ws, retries = 0, lastLive;
   // Two small viewport marks bind the live socket to the captured tab.
   // Avoid near-black, near-white and desaturated proof colours.
   let proof;
@@ -60,12 +60,21 @@
     try {
     buttonMark?.remove();
     if (document.hidden) return reply({state:"hidden"});
+    const dying = me ?? lastLive?.object;
+    if (dying && (dying.dead || dying.dying)) {
+      // The client replaces a removed snake's ID with -1234 before
+      // flagging death. Bind that event to the same JS object last sent live.
+      const player = Number.isSafeInteger(dying.id) ? dying.id : undefined;
+      const endedPlayer = dying === lastLive?.object &&
+        (player === lastLive.id || player === -1234 || player === undefined) ? lastLive.id : undefined;
+      return reply({state:"dead", player, endedPlayer, restart:restart()});
+    }
     if (!me) return reply({state:"idle", restart:restart()});
-    if (me.dead || me.dying) return reply({state:"dead", player:Number.isSafeInteger(me.id) ? me.id : undefined, restart:restart()});
+    if (me !== lastLive?.object || me.id !== lastLive.id) lastLive = undefined;
     const reject = (rule, value, state = "invalid") => reply({state, issue:{rule, value}});
     const finite = value => Number.isFinite(value) && Math.abs(value) < 1000000;
     const validPoint = p => valid(p) && point(p).every(finite);
-    if (!validPoint(me) || !finite(me.ang) || !Number.isSafeInteger(me.id)) return reject("player.pose");
+    if (!validPoint(me) || !finite(me.ang) || (!Number.isSafeInteger(me.id) || me.id < 0)) return reject("player.pose");
     if (!Array.isArray(w.foods) || !Array.isArray(w.slithers)) return reject("world.arrays");
     const camera = [w.view_xx, w.view_yy, w.gsc, w.mww || 2*w.mww2, w.mhh || 2*w.mhh2, w.grd];
     if (!camera.every(finite) || camera[2]<0.001 || camera[2]>20 ||
@@ -122,6 +131,7 @@
         food:foods.map(pellet), prey:prey.map(pellet), snakes});
     if (message.length > 500000) return reject("payload.bytes", message.length);
     ws.send(message);
+    lastLive = {object:me, id:me.id};
     } catch { if (ws.readyState===1) reply({state:"invalid",issue:{rule:"reader.exception"}}); }
   }
   function connect() {

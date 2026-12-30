@@ -3,6 +3,12 @@
 Локальное приложение macOS для эксперимента с FlyWire. Игра работает в отдельном окне Safari. Droslither захватывает отмеченный прямоугольник, стимулирует модель по видимым объектам и преобразует активность нисходящих нейронов в команды мыши.
 
 
+## 0.11.1 — Safari reliability hotfix
+
+Refresh «Код Safari» after upgrading. Diagnostic aim is decoded in Double and wrapped modulo one revolution. An absent or malformed aim leaves world validation unaffected. The game client can replace a removed snake's ID with a sentinel during death. The reader reports the previously live ID only when it can match the same browser object, and the app still requires the armed tab and player identity. A restart needs marked button evidence, helper acknowledgement and a different verified player.
+
+Run `node tests/reader.cjs` and `./run.sh --vision-probe` for the focused reader and native fixtures. Live restart still requires an attended check.
+
 ## 0.11.0 — Observation recovery and neural activity
 
 [Methods and lab results](SENSORIMOTOR11.md) · [Measured summary](results11.json)

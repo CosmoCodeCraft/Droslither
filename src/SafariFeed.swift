@@ -1,13 +1,37 @@
 import Foundation
 import Network
 
+// Browser aim is diagnostic. Decode in Double, reduce on the circle, then
+// narrow for rendering. Missing or malformed values do not affect geometry.
+@propertyWrapper
+struct BrowserAim: Decodable {
+    var wrappedValue: Float?
+
+    init(wrappedValue: Float?) { self.wrappedValue = wrappedValue }
+
+    init(from decoder: Decoder) throws {
+        guard let value = try? decoder.singleValueContainer().decode(Double.self), value.isFinite else {
+            wrappedValue = nil
+            return
+        }
+        let wrapped = value.remainder(dividingBy: 2 * Double.pi)
+        wrappedValue = Float(wrapped == -Double.pi ? Double.pi : wrapped)
+    }
+}
+
+extension KeyedDecodingContainer {
+    func decode(_ type: BrowserAim.Type, forKey key: Key) throws -> BrowserAim {
+        (try? decodeIfPresent(type, forKey:key)) ?? BrowserAim(wrappedValue:nil)
+    }
+}
+
 struct SafariSnapshot: Decodable {
     let seq: Int
     let player: Int
     let pose, camera: [Float]
     let food, prey: [[Float]]
     let snakes: [[[Float]]]
-    var aim: Float? = nil
+    @BrowserAim var aim: Float? = nil
     var proof: UInt32? = nil
 
     var ids: [Int]? = nil
@@ -34,7 +58,6 @@ struct SafariSnapshot: Decodable {
         guard (0.001...20).contains(camera[2]), (100...32000).contains(camera[3]),
               (100...32000).contains(camera[4]) else { return SafariIssue("native.camera.range") }
         guard geometryKnown else { return SafariIssue("native.dimensions_or_ids", snakes.count) }
-        guard aim.map({ $0.isFinite && abs($0) <= .pi }) ?? true else { return SafariIssue("native.aim") }
         guard food.count + prey.count <= 2400, (food + prey).allSatisfy({ row($0, 3) && $0[2] > 0 })
         else { return SafariIssue("native.food", food.count + prey.count) }
         guard snakes.count <= 128, snakes.allSatisfy({ !$0.isEmpty && $0.count <= 4096 && $0.allSatisfy { row($0, 2) } })
@@ -85,7 +108,7 @@ final class SafariFeed: @unchecked Sendable {
     private var dead = false
     private var issue: SafariIssue?
     private var stopped = false
-    private struct Reply: Decodable { let seq: Int; let state: String; let proof: UInt32?; let restart: [Float]?; let player: Int?; let issue: SafariIssue? }
+    private struct Reply: Decodable { let seq: Int; let state: String; let proof: UInt32?; let restart: [Float]?; let player: Int?; let endedPlayer: Int?; let issue: SafariIssue? }
     private var lastReply: (Reply, Double)?
     func continuation() -> (String, Double, UInt32, [Float]?)? {
         lock.withLock {
@@ -95,13 +118,13 @@ final class SafariFeed: @unchecked Sendable {
         }
     }
 
-    func read() -> (world: TimedWorld?, status: String, dead: Bool, proof: UInt32?, player: Int?, hidden: Bool, issue: SafariIssue?) {
+    func read() -> (world: TimedWorld?, status: String, dead: Bool, proof: UInt32?, player: Int?, endedPlayer: Int?, hidden: Bool, issue: SafariIssue?) {
         lock.withLock {
             let recent = lastReply.flatMap { monotonic() - $0.1 < 0.105 ? $0.0 : nil }
             if let latest, monotonic() - latest.time >= 0.105 {
-                return (nil, "Нет свежих данных [transport.stale]", false, nil, nil, false, SafariIssue("transport.stale"))
+                return (nil, "Нет свежих данных [transport.stale]", false, nil, nil, nil, false, SafariIssue("transport.stale"))
             }
-            return (latest, status, dead && recent != nil, recent?.proof, recent?.player, recent?.state == "hidden", issue)
+            return (latest, status, dead && recent != nil, recent?.proof, recent?.player, recent?.endedPlayer, recent?.state == "hidden", issue)
         }
     }
 

@@ -1558,13 +1558,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func finishRound(at now: Double) {
-        guard mode == .running, armed, autoRound.state == .on, let token, let activeProof,
+        guard mode == .running, armed, autoRound.state == .on, let token, let activeProof, let armedPlayer,
               let reply = feed?.continuation(), reply.0 == "dead", reply.2 == activeProof,
               let target, target.active(), mouse?.send(MousePacket(kind:"hold", token:token,time:now)) == true else {
             halt(.ended,"Партия завершена. Запустите новую партию в Safari."); return
         }
         observationRecovery = nil
-        pendingRound = RoundContinuation(token: token, proof: activeProof, now: now)
+        pendingRound = RoundContinuation(token: token, proof: activeProof, endedPlayer:armedPlayer, now: now)
         stateID = UUID()
         self.token = nil
         armed = false
@@ -1589,7 +1589,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             halt(.paused,"Автоповтор отменён. Проверьте окно, связь и кнопку повтора."); return true
         }
         let reply = feed?.continuation()
-        if reply?.0 == "live", channel?.world != nil, round.sent, round.acknowledged {
+        if reply?.0 == "live", let world = channel?.world, round.acceptsNewPlayer(world.value) {
             round.missingSince = nil
             pendingRound = round
             if mode == .ended { requestPlay(newParty:true, continuation:true) }
@@ -1672,8 +1672,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                     return
                 }
                 if channel.dead {
-                    if channel.proof == activeProof && channel.player == armedPlayer { finishRound(at: now) }
-                    else { halt(.paused, "Не подтверждена завершившаяся партия.") }
+                    if RoundContinuation.confirmsDeath(proof:channel.proof,expectedProof:activeProof,
+                        endedPlayer:channel.endedPlayer,expectedPlayer:armedPlayer) {
+                        finishRound(at: now)
+                    } else {
+                        halt(.paused, "Не подтверждена завершившаяся партия. [round.identity expected=\(armedPlayer ?? -1) observed=\(String(describing:channel.player)) lifecycle=\(String(describing:channel.endedPlayer)) proof=\(channel.proof == nil ? "missing" : channel.proof == activeProof ? "match" : "mismatch")]")
+                    }
                     return
                 }
                 if let snapshot = channel.world {
