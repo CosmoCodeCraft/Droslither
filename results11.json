@@ -1,0 +1,150 @@
+{
+  "matched": {
+    "baseline": {
+      "trials": 36,
+      "contacts": 13,
+      "pickups": 41,
+      "elapsedMs": 67600,
+      "flowActiveBatches": 0,
+      "sampledBatches": 3380,
+      "pulseBatches": 24,
+      "boostExecutedBatches": 0,
+      "sceneContacts": {
+        "trail": 0,
+        "barrier": 0,
+        "sweeping": 1,
+        "flank": 1,
+        "crossing": 0,
+        "conflict": 4,
+        "wall": 1,
+        "passage": 4,
+        "frontal": 0,
+        "approach": 2
+      },
+      "scenePickups": {
+        "trail": 28,
+        "barrier": 0,
+        "sweeping": 0,
+        "flank": 0,
+        "crossing": 0,
+        "conflict": 13,
+        "wall": 0,
+        "passage": 0,
+        "frontal": 0,
+        "approach": 0
+      },
+      "medianLabRealtimeRatio": 3.849,
+      "medianMetalMs": 4.902,
+      "p95MetalMs": 5.205,
+      "medianResponseMs": 60.0
+    },
+    "motion": {
+      "trials": 36,
+      "contacts": 13,
+      "pickups": 43,
+      "elapsedMs": 67920,
+      "flowActiveBatches": 3360,
+      "sampledBatches": 3396,
+      "pulseBatches": 24,
+      "boostExecutedBatches": 0,
+      "sceneContacts": {
+        "trail": 0,
+        "barrier": 0,
+        "sweeping": 1,
+        "flank": 1,
+        "crossing": 0,
+        "conflict": 4,
+        "wall": 1,
+        "passage": 4,
+        "frontal": 0,
+        "approach": 2
+      },
+      "scenePickups": {
+        "trail": 29,
+        "barrier": 0,
+        "sweeping": 0,
+        "flank": 0,
+        "crossing": 0,
+        "conflict": 14,
+        "wall": 0,
+        "passage": 0,
+        "frontal": 0,
+        "approach": 0
+      },
+      "medianLabRealtimeRatio": 3.848,
+      "medianMetalMs": 4.908,
+      "p95MetalMs": 5.23,
+      "medianResponseMs": 60.0
+    },
+    "pulse": {
+      "trials": 36,
+      "contacts": 13,
+      "pickups": 43,
+      "elapsedMs": 67820,
+      "flowActiveBatches": 3355,
+      "sampledBatches": 3391,
+      "pulseBatches": 24,
+      "boostExecutedBatches": 23,
+      "sceneContacts": {
+        "trail": 0,
+        "barrier": 0,
+        "sweeping": 1,
+        "flank": 1,
+        "crossing": 0,
+        "conflict": 4,
+        "wall": 1,
+        "passage": 4,
+        "frontal": 0,
+        "approach": 2
+      },
+      "scenePickups": {
+        "trail": 29,
+        "barrier": 0,
+        "sweeping": 0,
+        "flank": 0,
+        "crossing": 0,
+        "conflict": 14,
+        "wall": 0,
+        "passage": 0,
+        "frontal": 0,
+        "approach": 0
+      },
+      "medianLabRealtimeRatio": 3.86,
+      "medianMetalMs": 4.902,
+      "p95MetalMs": 5.204,
+      "medianResponseMs": 60.0
+    }
+  },
+  "repeatedDNp01Spikes": {
+    "target": [
+      0,
+      0,
+      0
+    ],
+    "target-mirror": [
+      0,
+      0,
+      0
+    ],
+    "expanding": [
+      50,
+      57,
+      66
+    ],
+    "expanding-mirror": [
+      45,
+      61,
+      73
+    ],
+    "parallel": [
+      34,
+      27,
+      17
+    ],
+    "parallel-mirror": [
+      37,
+      26,
+      19
+    ]
+  }
+}

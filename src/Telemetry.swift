@@ -25,12 +25,15 @@ struct NeuralSample: Encodable {
     // This is the full population's count in the last tick of the batch.
     let dynamics: String
     let groupSpikes, externalEvents: [[UInt32]]
+    let networkActivity: NetworkActivity?
     let spikesInLastTick: UInt32
     let spikeIntervalSimMs = 1
     let requestedInputHz, sensoryInputHz, sensoryOutputHz: [[Float]]
     let steeringOutputHz, escapeOutputHz: [Float]
     let steering: Float
     let boostRequested: Bool
+    let startlePulseRequested: Bool
+    let motionOnsetHz: Float
 
     init(_ output: NeuralOutput) {
         let reading = output.reading
@@ -47,6 +50,7 @@ struct NeuralSample: Encodable {
         dynamics = reading.dynamics
         groupSpikes = reading.groupSpikes
         externalEvents = reading.externalEvents
+        networkActivity = reading.networkActivity
         spikesInLastTick = reading.spikes
         requestedInputHz = reading.requestedRates.map { [$0.x, $0.y] }
         sensoryInputHz = reading.appliedRates.map { [$0.x, $0.y] }
@@ -55,6 +59,8 @@ struct NeuralSample: Encodable {
         escapeOutputHz = [reading.escapeRate.x, reading.escapeRate.y]
         steering = reading.angle
         boostRequested = reading.boost
+        startlePulseRequested = reading.experimentalBoost
+        motionOnsetHz = reading.motionOnsetHz
     }
 }
 

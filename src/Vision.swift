@@ -370,9 +370,11 @@ final class Vision: @unchecked Sendable {
                          direct: TimedWorld?) -> VisionReading {
         let observationTime = direct?.time ?? time
         let size = CGSize(width: width, height: height)
-        let old = prior.flatMap {
+        let temporal = prior.flatMap {
             observationTime > $0.time && observationTime - $0.time < 0.17 && $0.size == size &&
-            $0.proof == direct?.value.proof && $0.player == direct?.value.player &&
+            $0.proof == direct?.value.proof && $0.player == direct?.value.player ? $0 : nil
+        }
+        let old = temporal.flatMap {
             $0.zoom == direct.map { Array($0.value.camera[2...4]) } ? $0 : nil
         }
         var drive = Drive()
@@ -407,7 +409,17 @@ final class Vision: @unchecked Sendable {
             let proximity = one - (one - foreign.staticInput) * (one - boundaryPresence) * (one - uncertain.staticInput)
             looming = one - (one - foreign.dynamicInput) * (one - simd_max(boundary.dynamicInput, provisional.dynamicInput)) * (one - uncertain.dynamicInput)
             drive.threat = combineThreat(staticInput: proximity, looming: looming)
-            if let motion, let interval {
+            if let direct, let playerXY, let temporal, let before = temporal.playerXY,
+               temporal.zoom.map({ Array($0.dropFirst()) }) == Array(direct.value.camera[3...4]) {
+                // Approximate translation against a stationary world. Camera
+                // panning and zoom are not motion of the body.
+                let worldDelta = before-playerXY
+                let diameter = direct.value.playerWidth ?? 0
+                let dt = Float(observationTime-temporal.time)
+                if diameter > 0, simd_length(worldDelta) < 3*diameter {
+                    drive.flow = motionDrive(worldDelta * (scale/diameter),direction,scale,dt)
+                }
+            } else if direct == nil, let motion, let interval {
                 drive.flow = motionDrive(motion,direction,scale,interval)
             }
             if let direct, let prior, prior.sequence == direct.value.seq, prior.proof == direct.value.proof,
@@ -601,6 +613,22 @@ func visionProbe() throws {
           directVision.analyze(image, time: 2.09, direct: received)?.head == nil else {
         throw Failure("Browser proof, pixel-independent pose or stale-input rejection failed.")
     }
+    let recovering = ObservationRecovery(began: 2, target: target, proof: proof, player: 1,
+        viewport: [Float(width), Float(height)])
+    func resumes(_ world: SafariSnapshot = snapshot, now: Double = 2.08, frame: Double = 2.06,
+                 frames: Int = 3, sequence: Int? = 1, source: Double? = 2.06) -> Bool {
+        recovering.permits(now:now,target:target,world:TimedWorld(value:world,time:2.06),
+            frameTime:frame,sequence:sequence,sourceTime:source,stableFrames:frames)
+    }
+    var wrongTab = snapshot
+    wrongTab.proof = proof + 1
+    let wrongPlayer = SafariSnapshot(seq: 2, player: 2, pose: snapshot.pose, camera: snapshot.camera,
+        food: [], prey: [], snakes: [], proof: proof, ids: [], widths: [], playerWidth: 29, radius: 1000)
+    guard resumes(), !resumes(wrongTab), !resumes(wrongPlayer), !resumes(now:2.81), !resumes(frame:1.999),
+          !resumes(frames:2), !resumes(sequence:2), !resumes(source:nil) else {
+        throw Failure("Same-session observation recovery accepted stale or mismatched evidence.")
+    }
+    print("Observation recovery: fresh same-session frames pass. Stale and mismatched frames fail.")
     var round = RoundContinuation(token: UUID(), proof: proof, now: 2)
     func verifiedPoint(_ id: Int, _ at: Double = 2.01) -> CGPoint? {
         round.confirm([0.5,0.5,0.20,0.1], frame: CapturedFrame(pixels:image,time:2,id:id),

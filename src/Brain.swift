@@ -38,6 +38,60 @@ struct Drive {
     var flow = SIMD2<Float>.zero
 }
 
+// A single startle-linked pulse after steering has developed. All inputs are
+// measured neural quantities. The game plant decides how the pulse affects speed.
+struct StartlePulse {
+    private var remaining: Float = 0
+    private var refractory: Float = 0
+
+    mutating func update(coordinated: Bool, spike: Bool, seconds: Float) -> Bool {
+        refractory = max(0,refractory-seconds)
+        if !coordinated { remaining = 0; return false }
+        if spike && refractory == 0 { remaining = 0.06; refractory = 0.65 }
+        let act = remaining > 0
+        remaining = max(0,remaining-seconds)
+        return act
+    }
+}
+
+struct NetworkActivity: Encodable {
+    let batchSpikes, injectedEvents, spikesUnderExternalDrive: Int
+    let simulatedMs, neurons: Int
+    let unique100Ms, unique1Second: Int
+    var activeFraction: Double { Double(unique1Second) / Double(neurons) }
+}
+
+// Counts use existing coherent Metal buffers. Unique counts assign spikes
+// to their batch end, so the first included batch may cross the time boundary.
+struct NetworkActivityMeter {
+    private var lastActive = [Int32]()
+    private var tick: Int32 = 0
+
+    mutating func clear() {
+        lastActive.removeAll(keepingCapacity:true)
+        tick = 0
+    }
+
+    mutating func update(_ counts: UnsafePointer<UInt32>, neurons: Int, elapsed: Int) -> NetworkActivity {
+        if lastActive.count != neurons { lastActive = Array(repeating:-1001,count:neurons) }
+        tick += Int32(elapsed)
+        let short = tick - 100, long = tick - 1000
+        var spikes = 0, events = 0, driven = 0, near = 0, recent = 0
+        for i in 0..<neurons {
+            let count = counts[i*4]
+            spikes += Int(count)
+            events += Int(counts[i*4+1])
+            driven += Int(counts[i*4+3])
+            if count > 0 { lastActive[i] = tick }
+            let last = lastActive[i]
+            if last > short { near += 1 }
+            if last > long { recent += 1 }
+        }
+        return NetworkActivity(batchSpikes:spikes,injectedEvents:events,spikesUnderExternalDrive:driven,
+            simulatedMs:elapsed,neurons:neurons,unique100Ms:near,unique1Second:recent)
+    }
+}
+
 struct BrainReading {
     let turnRate, escapeRate: SIMD2<Float>
     let sensoryRates: [SIMD2<Float>]
@@ -47,9 +101,12 @@ struct BrainReading {
     let angle: Float
     let escapeFraction: Float
     let boost: Bool
+    let experimentalBoost: Bool
+    let motionOnsetHz: Float
     let dynamics: String
     let groupSpikes: [[UInt32]]
     let externalEvents: [[UInt32]]
+    let networkActivity: NetworkActivity?
     let spikes: UInt32
     let simulatedMilliseconds: Int
     let computeMilliseconds: Double
@@ -112,6 +169,10 @@ final class Brain: @unchecked Sendable {
     private var boost = false
     private var boostLoad: Float = 0
     private var boostDwell: Float = 0
+    private var startle = StartlePulse()
+    private var flowOnset: Float = 8
+    private var activityMeter = NetworkActivityMeter()
+    private(set) var highlightGroups: [[UInt32]] = []
     private var previousTick: TimeInterval?
     private(set) var counts = [String: [UInt32]]()
     var backend: String { sim.map { flysim_backend($0) == FLYSIM_GPU ? "Metal" : "CPU" } ?? "—" }
@@ -129,6 +190,9 @@ final class Brain: @unchecked Sendable {
         })
         cloud = try PointCloud(resources.appendingPathComponent("points.bin"),
                                neurons: metadata.neurons, expected: metadata.mapped_points, include: motorRows)
+        highlightGroups = (inputs + outputs).map { pair in
+            pair.flatMap { set in (0..<flysim_set_size(sim,set)).map { droslither_row(sim,set,$0) } }
+        }
     }
 
     deinit { if let sim { flysim_close(sim) } }
@@ -175,6 +239,7 @@ final class Brain: @unchecked Sendable {
     private var countRows = [[UInt32]]()
     private var diagnosticsActive = false
     func configureLab(_ config: LabConfig) {
+        flowOnset = config.motionOnset ?? 8
         #if LAB_DYNAMICS
         var flags: UInt32 = config.dynamics == "exact" ? 1 : 0
         if config.dynamics == "scale" { flags |= 16 }
@@ -193,12 +258,14 @@ final class Brain: @unchecked Sendable {
 
     func reset() {
         if let sim { droslither_reset(sim) }
+        activityMeter.clear()
         applied = Array(repeating: .zero, count: 3)
         previousTick = nil
         turn = 0
         boost = false
         boostLoad = 0
         boostDwell = 0
+        startle = StartlePulse()
     }
 
     private func open() throws {
@@ -249,6 +316,7 @@ final class Brain: @unchecked Sendable {
         boost = false
         boostLoad = 0
         boostDwell = 0
+        startle = StartlePulse()
     }
 
     // Passive lab taps on the already-downloaded production rate buffer.
@@ -273,7 +341,7 @@ final class Brain: @unchecked Sendable {
             for side in 0..<2 {
                 let hz = requested[group][side]
                 // Keep the tested 6.25 Hz contralateral looming response.
-                let onset: Float = group == 1 ? 6 : 8
+                let onset: Float = group == 1 ? 6 : group == 2 ? flowOnset : 8
                 let threshold: Float = applied[group][side] > 0 ? onset * 0.75 : onset
                 #if LAB_PHASE
                 if spreadOnset && hz >= threshold && applied[group][side] == 0 {
@@ -321,8 +389,10 @@ final class Brain: @unchecked Sendable {
         boost = coordinated && (boost ? boostLoad >= settings.boostOffHz : boostDwell >= 0.06)
         let glow = render ? cloud.rows.map { rates[Int($0)] } : []
         var counts = [[UInt32]](), events = [[UInt32]]()
+        var networkActivity: NetworkActivity?
         #if LAB_DYNAMICS
         if diagnosticsActive, let d = dr_counts(sim) {
+            networkActivity = activityMeter.update(d,neurons:Int(metadata.neurons),elapsed:Int(ticks))
             for index in stride(from:0,to:countRows.count,by:2) {
                 let rows = countRows[index...index+1]
                 counts.append(rows.map { $0.reduce(UInt32(0)) { $0 + d[Int($1)*4] } })
@@ -330,9 +400,13 @@ final class Brain: @unchecked Sendable {
             }
         }
         #endif
+        let dominant = escapeDifference > 0 ? 0 : 1
+        let spike = counts.last?[dominant] ?? 0
+        let experimentalBoost = startle.update(
+            coordinated: coordinated && abs(turn) >= 0.40, spike: spike > 0, seconds: seconds)
         let compute = ProcessInfo.processInfo.systemUptime - start
         return BrainReading(turnRate: steering, escapeRate: escape, sensoryRates: sensory, requestedRates: requested, appliedRates: applied,
-                            beforeFilter: targetAngle, angle: turn, escapeFraction: escapeFraction, boost: boost, dynamics:profile, groupSpikes:counts, externalEvents:events, spikes: droslither_spikes_in_last_tick(sim),
+                            beforeFilter: targetAngle, angle: turn, escapeFraction: escapeFraction, boost: boost, experimentalBoost:experimentalBoost, motionOnsetHz:flowOnset, dynamics:profile, groupSpikes:counts, externalEvents:events, networkActivity:networkActivity, spikes: droslither_spikes_in_last_tick(sim),
                             simulatedMilliseconds: Int(ticks), computeMilliseconds: compute * 1000,
                             metalMilliseconds: metalMilliseconds,
                             speed: Double(ticks) / 1000 / max(elapsed, compute), glow: glow)
@@ -354,6 +428,22 @@ func brainProbe() throws {
         return result
     }
     let idle = try scenario("idle", Drive())
+    var pulse = StartlePulse()
+    guard !pulse.update(coordinated:false,spike:true,seconds:0.02),
+          pulse.update(coordinated:true,spike:true,seconds:0.02),
+          !pulse.update(coordinated:false,spike:false,seconds:0.02),
+          !pulse.update(coordinated:true,spike:true,seconds:0.02),
+          pulse.update(coordinated:true,spike:true,seconds:0.65) else {
+        throw Failure("Startle pulse coordination or refractory timing failed.")
+    }
+    var meter = NetworkActivityMeter()
+    let counters: [UInt32] = [3,1,1,1, 0,1,0,0]
+    let activity = counters.withUnsafeBufferPointer {
+        meter.update($0.baseAddress!,neurons:2,elapsed:20)
+    }
+    guard activity.batchSpikes == 3, activity.injectedEvents == 2,
+          activity.spikesUnderExternalDrive == 1, activity.unique100Ms == 1,
+          activity.unique1Second == 1 else { throw Failure("Network activity counter semantics failed.") }
     let left = try scenario("food L", Drive(food: SIMD2(1, 0)))
     let right = try scenario("food R", Drive(food: SIMD2(0, 1)))
     let threat = try scenario("loom R", Drive(threat: SIMD2(0, 1)))

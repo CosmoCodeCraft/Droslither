@@ -229,6 +229,7 @@ final class MouseGuard {
     private var heldAt: CGPoint?
     private var test = false
     private var waiting = false
+    private var observationDeadline: Double?
     private var clicked = false
     private var tap: CFMachPort?
     private let source = CGEventSource(stateID: .privateState)
@@ -278,6 +279,7 @@ final class MouseGuard {
     private func stop(_ reason: String, announce: Bool = true) {
         let ended = gate.token
         waiting = false
+        observationDeadline = nil
         clicked = false
         gate.stop()
         release()
@@ -293,7 +295,12 @@ final class MouseGuard {
 
     private func tick() {
         guard let target else { return }
-        if gate.expired(at: monotonic()) { stop("Watchdog: истёк срок команды."); return }
+        let tickTime = monotonic()
+        if let observationDeadline, tickTime >= observationDeadline {
+            stop("Время восстановления связи истекло.")
+            return
+        }
+        if gate.expired(at: tickTime) { stop("Watchdog: истёк срок команды."); return }
         if let problem = target.inactiveReason(test: test) { stop(problem); return }
         if let tap, !CGEvent.tapIsEnabled(tap: tap) { stop("Системный монитор ввода отключён."); return }
         let now = monotonic()
@@ -312,13 +319,32 @@ final class MouseGuard {
     private func receive(_ input: MousePacket) {
         let now = monotonic()
         switch input.kind {
+        case "observe-wait", "observe-resume":
+            guard !test, !waiting, let target, !gate.expired(at: now), gate.allows(input, at: now),
+                  let tap, CGEvent.tapIsEnabled(tap: tap), CGPreflightPostEventAccess(),
+                  target.active() else { stop("Восстановление отменено. Проверьте окно и управление."); return }
+            if input.kind == "observe-wait" {
+                if observationDeadline == nil {
+                    observationDeadline = now + ObservationRecovery.timeout
+                    release()
+                    lastCommandPoint = nil
+                }
+                guard let observationDeadline, now < observationDeadline else { stop("Время восстановления связи истекло."); return }
+            } else {
+                guard let observationDeadline, now < observationDeadline else { stop("Восстановление не подтверждено."); return }
+                self.observationDeadline = nil
+            }
+            guard gate.allows(input, at: monotonic()), !gate.expired(at: monotonic()) else {
+                stop("Команда восстановления устарела."); return
+            }
+            gate.last = now
         case "hold", "restart":
             guard !test, let target, !gate.expired(at: now), gate.allows(input, at: now),
                   let tap, CGEvent.tapIsEnabled(tap: tap), CGPreflightPostEventAccess(),
                   target.active(at: input.point), !CGEventSource.buttonState(.hidSystemState, button: .left)
             else { stop("Продолжение отменено. Проверьте окно и управление."); return }
             if input.kind == "hold" {
-                if !waiting { release(); lastCommandPoint = nil; waiting = true }
+                if !waiting { release(); lastCommandPoint = nil; observationDeadline = nil; waiting = true }
                 gate.last = now
             } else {
                 guard waiting, !clicked, let point = input.point, target.permits(point),
@@ -368,7 +394,7 @@ final class MouseGuard {
             if !test { logger.notice("Game controller armed") }
             notice("armed", test ? "test" : "")
         case "command":
-            guard !waiting, let target, gate.allows(input, at: now), let point = input.point else { return }
+            guard !waiting, observationDeadline == nil, let target, gate.allows(input, at: now), let point = input.point else { return }
             if gate.expired(at: now) { stop("Watchdog: истёк срок команды."); return }
             if let problem = target.inactiveReason(at: point, test: test) { stop(problem); return }
             guard heldAt != nil || !CGEventSource.buttonState(.hidSystemState, button: .left) else {

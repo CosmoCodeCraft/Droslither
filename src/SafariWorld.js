@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   if (!/^(www\.)?slither\.(io|com)$/.test(location.hostname)) throw Error("Open the Slither game tab");
-  const ws = new WebSocket("ws://127.0.0.1:__PORT__/", "__KEY__");
+  let ws, retries = 0;
   // Two small viewport marks bind the live socket to the captured tab.
   // Avoid near-black, near-white and desaturated proof colours.
   let proof;
@@ -12,7 +12,8 @@
     if (Math.max(...rgb) - Math.min(...rgb) > 96) break;
   } while (true);
   const marks = [];
-  ws.onopen = () => {
+  function showMarks() {
+    if (marks.length) return;
     const hex = "#" + proof.toString(16).padStart(6, "0");
     for (const [x, y] of [[0.06,0.54], [0.94,0.44]]) {
       const mark = document.createElement("div");
@@ -21,7 +22,7 @@
       document.documentElement.append(mark);
       marks.push(mark);
     }
-  };
+  }
   const valid = p => p && Number.isFinite(p.xx) && Number.isFinite(p.yy);
   const point = p => [p.xx+(Number.isFinite(p.fx)?p.fx:0),p.yy+(Number.isFinite(p.fy)?p.fy:0)];
   const diameter = p => Number.isFinite(p.sc) && p.sc>0 && p.sc<=6 ? 29*p.sc : null;
@@ -51,45 +52,94 @@
     document.documentElement.append(buttonMark);
     return rect;
   }
-  ws.onmessage = ({data}) => {
+  function receive({data}) {
     if (!/^\d+$/.test(data) || ws.bufferedAmount > 0) return;
+    retries = 0;
     const seq = Number(data), w = window, me = w.slither;
     const reply = state => ws.send(JSON.stringify({seq, proof, ...state}));
     try {
     buttonMark?.remove();
     if (document.hidden) return reply({state:"hidden"});
     if (!me) return reply({state:"idle", restart:restart()});
-    if (me.dead || me.dying) return reply({state:"dead", restart:restart()});
-    if (!valid(me) || !Number.isFinite(me.ang) || !Array.isArray(w.foods) || !Array.isArray(w.slithers))
-      return reply({state:"invalid"});
-    const other = w.slithers.filter(s => valid(s) && s !== me && s.id !== me.id && !s.dead && !s.dying);
+    if (me.dead || me.dying) return reply({state:"dead", player:Number.isSafeInteger(me.id) ? me.id : undefined, restart:restart()});
+    const reject = (rule, value, state = "invalid") => reply({state, issue:{rule, value}});
+    const finite = value => Number.isFinite(value) && Math.abs(value) < 1000000;
+    const validPoint = p => valid(p) && point(p).every(finite);
+    if (!validPoint(me) || !finite(me.ang) || !Number.isSafeInteger(me.id)) return reject("player.pose");
+    if (!Array.isArray(w.foods) || !Array.isArray(w.slithers)) return reject("world.arrays");
     const camera = [w.view_xx, w.view_yy, w.gsc, w.mww || 2*w.mww2, w.mhh || 2*w.mhh2, w.grd];
-    if (!camera.every(Number.isFinite) || !Number.isSafeInteger(me.id) || other.length > 128)
-      return reply({state:"invalid"});
-    if (!(w.grd>0 && Number.isFinite(w.flux_grd) && w.flux_grd>0)) return reply({state:"radius"});
-    const ids = other.map(s=>s.id), widths = other.map(diameter);
-    if (!diameter(me) || widths.includes(null) || !ids.every(Number.isSafeInteger) ||
-        new Set(ids).size!==ids.length) return reply({state:"invalid"});
-    const foods=w.foods.filter(food), prey=(w.preys||[]).filter(food);
-    if (foods.length+prey.length>2400) return reply({state:"limit"});
-    const snakes = other.map(s => {
-      if ((s.pts||[]).some(p=>!valid(p))) return null;
-      const pts = (s.pts || []).map(point);
-      const d = p => Math.hypot(p[0]-s.xx, p[1]-s.yy);
-      if (pts.length >= 4096) return null;
+    if (!camera.every(finite) || camera[2]<0.001 || camera[2]>20 ||
+        camera.slice(3,5).some(n => n<100 || n>32000)) return reject("camera");
+    if (!(w.grd>0 && finite(w.flux_grd) && w.flux_grd>=1)) return reject("boundary.radius", undefined, "radius");
+    const playerWidth = diameter(me);
+    if (!(playerWidth>=1)) return reject("player.width");
+    const other = w.slithers.filter(s => s && s !== me && s.id !== me.id && !s.dead && !s.dying);
+    const ids = [], widths = [], snakes = [], seen = new Set();
+    let skippedBodies = 0;
+    for (const snake of other) {
+      // Only omit a body when all of its known segments lie beyond the same
+      // viewport edge, including the maximum client diameter.
+      if (!validPoint(snake) || !Array.isArray(snake.pts) ||
+          snake.pts.length >= 4096 || Array.from(snake.pts).some(p => !validPoint(p)))
+        return reject("opponent.positions", other.length);
+      const head = point(snake);
+      const pts = snake.pts.map(point);
+      const all = [head, ...pts];
+      const idOK = Number.isSafeInteger(snake.id) && !seen.has(snake.id);
+      // The client uses sc = 1 + (sct - 2) / 106, capped at 6.
+      const width = diameter(snake) ?? (Number.isSafeInteger(snake.sct) && snake.sct>=2
+        ? 29*Math.min(6,1+(snake.sct-2)/106) : null);
+      if (!idOK || !(width>=1)) {
+        const far = [0,1].some(axis => {
+          const bound = camera[axis+3]/(2*camera[2])+174;
+          return [-1,1].some(side => all.every(p => side*(p[axis]-camera[axis])>bound));
+        });
+        if (far && pts.length) { skippedBodies++; continue; }
+        return reject(idOK ? "opponent.width" : "opponent.identity", other.length);
+      }
+      const d = p => Math.hypot(p[0]-head[0], p[1]-head[1]);
       if (pts.length && d(pts[0]) > d(pts[pts.length-1])) pts.reverse();
-      return [point(s), ...pts];
-    });
-    if (snakes.includes(null)) return reply({state:"invalid"});
+      seen.add(snake.id);
+      ids.push(snake.id); widths.push(width); snakes.push([head, ...pts]);
+      if (snakes.length>128) return reject("opponent.count", snakes.length);
+    }
+    const foods = w.foods.filter(p => food(p) && [p.xx,p.yy,p.sz].every(finite));
+    const preySource = Array.isArray(w.preys) ? w.preys : [];
+    const prey = preySource.filter(p => food(p) && [p.xx,p.yy,p.sz].every(finite));
+    const omittedFood = w.foods.length+preySource.length-foods.length-prey.length;
+    const excessFood = Math.max(0,foods.length+prey.length-2400);
+    if (excessFood) {
+      // Food is optional for safety. Limit the payload, retaining nearest pellets.
+      foods.push(...prey);
+      foods.sort((a,b) => Math.hypot(a.xx-me.xx,a.yy-me.yy)-Math.hypot(b.xx-me.xx,b.yy-me.yy));
+      foods.length = 2400; prey.length = 0;
+    }
     const aim = Number.isFinite(w.xm) && Number.isFinite(w.ym) && Math.hypot(w.xm,w.ym) > 16
       ? Math.atan2(w.ym,w.xm) : undefined;
     const message = JSON.stringify({seq, aim, proof, state:"live", player:me.id, pose:[...point(me),me.ang], camera,
-        ids,widths,playerWidth:diameter(me),radius:w.flux_grd,
+        ids,widths,playerWidth,radius:w.flux_grd,
+        omittedFood:omittedFood+excessFood,skippedBodies,
         food:foods.map(pellet), prey:prey.map(pellet), snakes});
-    if (message.length > 500000) return reply({state:"invalid"});
+    if (message.length > 500000) return reject("payload.bytes", message.length);
     ws.send(message);
-    } catch { if (ws.readyState===1) reply({state:"invalid"}); }
-  };
-  ws.onclose = () => { buttonMark?.remove(); marks.forEach(mark => mark.remove()); console.info("Droslither disconnected"); };
+    } catch { if (ws.readyState===1) reply({state:"invalid",issue:{rule:"reader.exception"}}); }
+  }
+  function connect() {
+    const socket = new WebSocket("ws://127.0.0.1:__PORT__/", "__KEY__");
+    ws = socket;
+    socket.onopen = showMarks;
+    socket.onmessage = event => { if (ws === socket) receive(event); };
+    socket.onclose = () => {
+      if (ws !== socket) return;
+      buttonMark?.remove();
+      if (retries < 2) {
+        setTimeout(connect, ++retries * 110);
+      } else {
+        marks.splice(0).forEach(mark => mark.remove());
+        console.info("Droslither disconnected");
+      }
+    };
+  }
+  connect();
   return "Droslither reader started";
 })();

@@ -66,7 +66,7 @@ final class Dashboard {
     private func table(_ title: String, labels: [String], bilateral: Bool) -> (NSView, [[NSTextField]]) {
         let fields = labels.map { _ in (0..<(bilateral ? 2 : 1)).map { _ in label("—", size: 11, value: true) } }
         let header = [label(title, size: 11)] + (bilateral ? [label("Лево", size: 10), label("Право", size: 10)] : [])
-        let empty = (labels.count..<5).map { _ in header.map { _ in label("", size: 11) } }
+        let empty = (labels.count..<max(5,labels.count)).map { _ in header.map { _ in label("", size: 11) } }
         let grid = NSGridView(views: [header] + zip(labels, fields).map { [label($0.0, size: 11)] + $0.1 } + empty)
         grid.rowSpacing = 3
         grid.columnSpacing = 7
@@ -82,7 +82,7 @@ final class Dashboard {
     }
 
     func rateTables() -> NSView {
-        let (a, af) = table("СТИМУЛ · Гц", labels: inputNames, bilateral: true)
+        let (a, af) = table("СТИМУЛ · Гц", labels: inputNames + inputNames.map { $0 + " запр." }, bilateral: true)
         let (b, bf) = table("ИЗМЕРЕНО · Гц", labels: neuralNames, bilateral: true)
         let (c, cf) = table("МОТОРНЫЙ ВЫХОД", labels: outputNames, bilateral: false)
         let (d, df) = table("СЧЁТ", labels: scoreNames, bilateral: false)
@@ -108,7 +108,7 @@ final class Dashboard {
                 }
             }
         }
-        rates(inputs, neural?.sensoryInputHz ?? [])
+        rates(inputs, neural.map { $0.sensoryInputHz + $0.requestedInputHz } ?? [])
         rates(activity, neural.map { $0.sensoryOutputHz + [$0.steeringOutputHz, $0.escapeOutputHz] } ?? [])
         fill(outputs.flatMap { $0 }, outputValues)
     }

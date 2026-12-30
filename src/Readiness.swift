@@ -9,6 +9,8 @@ struct RoundContinuation {
     let deadline: Double
     var sent = false
     var acknowledged = false
+    var missingSince: Double?
+    mutating func clearButtonEvidence() { previous = nil }
     private var previous: (CGPoint, Int)?
     init(token: UUID, proof: UInt32, now: Double) {
         self.token = token
@@ -87,5 +89,27 @@ final class ReadinessStrip: NSView {
             field.frame = CGRect(x: CGFloat(i % columns)*width, y: columns == 8 ? 12 : i < 4 ? 24 : 2,
                                  width: width-2, height: 18)
         }
+    }
+}
+
+struct ObservationRecovery {
+    static let timeout = 0.8
+    let began: Double
+    let target: Target
+    let proof: UInt32
+    let player: Int
+    let viewport: [Float]
+
+    func permits(now: Double, target: Target, world: TimedWorld, frameTime: Double,
+                 sequence: Int?, sourceTime: Double?, stableFrames: Int) -> Bool {
+        guard let sourceTime else { return false }
+        let value = world.value
+        guard value.camera.count == 6 else { return false }
+        return now < began + Self.timeout && self.target == target &&
+            value.proof == proof && value.player == player &&
+            Array(value.camera[3...4]) == viewport &&
+            frameTime > began && sourceTime > began && sourceTime <= world.time &&
+            sequence.map { $0 <= value.seq } == true && stableFrames >= 3 &&
+            (0..<0.1).contains(now - frameTime) && (0..<0.105).contains(now - sourceTime)
     }
 }

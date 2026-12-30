@@ -5,9 +5,10 @@ typealias Vec = SIMD2<Float>
 
 enum LabScene: String, CaseIterable, Codable {
     case empty, target, symmetric, trail, choice, expanding, frontal, flank, crossing, parallel, wall, conflict, barrier, sweeping, approach
-    case arc, parallelFood, remains, forage
+    case arc, parallelFood, remains, forage, passage
     var title: String {
         switch self {
+        case .passage: return "Узкий проход"
         case .arc: return "Дуга границы"
         case .parallelFood: return "Две цепочки"
         case .remains: return "Скопление"
@@ -36,6 +37,8 @@ struct LabConfig: Codable {
     var dynamics = "legacy"
     var input = "periodic"
     var shared = false
+    var motionOnset: Float?
+    var boostExperiment: Bool?
     var silence = false
     var visual = false
     var retina = false
@@ -78,7 +81,9 @@ struct LabConfig: Codable {
               (0.25...4).contains(size), (0...12).contains(stimulusSpeed) else {
             throw Failure("Проверьте диапазоны параметров. Время задаётся с шагом 20 мс.")
         }
-        guard ["legacy","exact","scale"].contains(dynamics),
+        guard motionOnset.map({ (1...8).contains($0) }) ?? true,
+              boostExperiment != true || body == .snake,
+              ["legacy","exact","scale"].contains(dynamics),
               ["periodic","random","additive","additive-random"].contains(input),
               !(input.contains("random") && spread),
               !(input.contains("additive") && dynamics != "exact") else {
@@ -154,6 +159,15 @@ struct LabPlant {
                 }
                 for i in 0..<24 { discs.append(pellet(Float(i%8)-3,Float(i/8)*3-3)) }
                 discs.removeAll { $0.collectible && simd_length($0.center)<1 }
+            }
+        case .passage:
+            let gap = max(0.95, 0.8*c.size+0.65)
+            for i in 0..<18 {
+                let x = d+Float(i)*0.45
+                for side: Float in [-1,1] {
+                    discs.append(LabDisc(center:Vec(x, y+side*gap),radius:0.45*c.size,contrast:0.75))
+                }
+                if i.isMultiple(of:2) { discs.append(pellet(x,y)) }
             }
         case .barrier,.sweeping:
             let moving = c.scene == .sweeping

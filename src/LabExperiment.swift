@@ -36,6 +36,7 @@ struct LabTrace: Encodable {
     let trial: Int
     let ms: Int
     let stimulusOn, resetAtOnset: Bool
+    let experimentalBoost: Bool
     let beforeMotorFilter: Float
     let command: LabAct
     let executed: LabAct?
@@ -152,12 +153,15 @@ final class LabExperiment: @unchecked Sendable {
         let heading = plant.heading
         let groups = brain.rates(at:rows)
         guard let defence = groups["DNp09"], defence.count == 2 else { throw Failure("Нет данных DNp09.") }
-        let command = motor.decode(bearing:aim,turn:r.angle,common:(defence[0]+defence[1])*0.5,
+        var command = motor.decode(bearing:aim,turn:r.angle,common:(defence[0]+defence[1])*0.5,
             body:c.body,decoder:c.decoder,brake:c.brake,limit:c.maxTurn)
+        if c.boostExperiment == true, r.experimentalBoost {
+            command = LabAct(bearing:command.bearing,yawRate:command.yawRate,speedFraction:1.6)
+        }
         plant.advance(command)
         replay?.replay(command)
         metrics.add(r,at:plant.elapsed,config:c)
-        let trace = LabTrace(trial:trial,ms:plant.elapsed,stimulusOn:on,resetAtOnset:isolated,
+        let trace = LabTrace(trial:trial,ms:plant.elapsed,stimulusOn:on,resetAtOnset:isolated,experimentalBoost:r.experimentalBoost,
             beforeMotorFilter:r.beforeFilter,command:command,executed:plant.executed,
             actualSpeed:plant.actualSpeed,clearanceSoFar:plant.clearance,obstacleEvidence:sample.obstacles,
             sensory:sample.patches,
@@ -214,6 +218,8 @@ func labBatch(_ args: [String]) throws {
                 throw Failure("Unknown experimental mode")
             }
         case "--dynamics": base.dynamics = try argument()
+        case "--motion-onset": base.motionOnset = try argument()
+        case "--boost-experiment": base.boostExperiment = true
         case "--input": base.input = try argument()
         case "--seed": base.seed = try argument()
         case "--trials": trials = try argument()

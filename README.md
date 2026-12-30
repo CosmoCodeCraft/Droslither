@@ -3,6 +3,14 @@
 Локальное приложение macOS для эксперимента с FlyWire. Игра работает в отдельном окне Safari. Droslither захватывает отмеченный прямоугольник, стимулирует модель по видимым объектам и преобразует активность нисходящих нейронов в команды мыши.
 
 
+## 0.11.0 — Observation recovery and neural activity
+
+[Methods and lab results](SENSORIMOTOR11.md) · [Measured summary](results11.json)
+
+Refresh «Код Safari» after upgrading. Diagnostic details include concise validation codes. Invalid food entries can be omitted. An uncertain opponent near the viewport suspends control.
+
+Inside an armed Safari session, a transient observation gap releases the button and holds movement commands for up to 800 ms. Three fresh screen-verified frames and the same player, tab proof, viewport and target are required for resumption. Focus loss, physical input or the emergency shortcut revoke the helper's authorization. A confirmed death from the same player may enter the existing optional restart workflow.
+
 ## 0.10.1 — Mouse verification
 
 The verification panel runs at normal window level and uses the same confinement checks as the game. Errors identify the test panel and distinguish focus, window level, geometry and occlusion.

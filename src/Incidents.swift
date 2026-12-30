@@ -21,6 +21,7 @@ struct IncidentGeometry: Encodable {
     let owners: [Int]
     let rejection: String?
     let truncated: Bool
+    let omittedFood, skippedBodies: Int?
     init(_ f:CapturedFrame,_ scene:VisionReading,_ snapshot:SafariSnapshot?) {
         let w = scene.world
         frameID=f.id; capture=f.time; sequence=scene.worldSequence; sourceTime=scene.worldTime
@@ -34,6 +35,7 @@ struct IncidentGeometry: Encodable {
         truncated=w.food.count>2400 || [w.foreign.sectors,w.boundary.sectors,w.foreign.uncertainSectors,
             w.boundary.provisionalSectors].contains { $0.count>128 }
         rejection=scene.rejection
+        omittedFood=snapshot?.omittedFood; skippedBodies=snapshot?.skippedBodies
     }
 }
 
@@ -47,6 +49,7 @@ struct IncidentEvent: Encodable {
     var confirmation: MouseConfirmation?
     var message: String?
     var cursorVerified: Bool?
+    var safariIssue: SafariIssue?
 }
 
 private struct IncidentHeader: Codable {
@@ -139,6 +142,7 @@ private struct ReplayRow:Decodable {
         let batchID,batchSimMs:Int
         let steering:Float
         let dynamics:String
+        let motionOnsetHz:Float?
     }
     let kind:String
     let drive:[Vec]?
@@ -158,10 +162,8 @@ func incidentReplay(_ args:[String]) throws {
     let meta=try decoder.decode(IncidentHeader.self,from:Data(header))
     let selected=args.count==2 ? args[1] : meta.dynamics
     guard meta.schema==1, ["legacy","exact"].contains(selected) else { throw Failure("Неизвестный формат или профиль.") }
-    let config=LabConfig(dynamics:selected)
-    try config.validate()
+    var config=LabConfig(dynamics:selected)
     let brain=try Brain(Bundle.main.resourceURL!,settings:meta.settings)
-    brain.configureLab(config); brain.reset()
     var last:Int?, count=0
     var delta=0.0
     for line in lines.dropFirst() {
@@ -169,7 +171,14 @@ func incidentReplay(_ args:[String]) throws {
         if row.kind=="pause" { brain.pause() }
         if row.kind=="reset" { brain.reset() }
         if row.kind != "batch" { continue }
-        guard let n=row.neural, n.dynamics==meta.dynamics, let d=row.drive, d.count==3,
+        guard let n=row.neural else { throw Failure("Нет нейронной серии.") }
+        if count == 0 {
+            config.motionOnset = n.motionOnsetHz
+            try config.validate()
+            brain.configureLab(config)
+            brain.reset()
+        }
+        guard n.motionOnsetHz==config.motionOnset, n.dynamics==meta.dynamics, let d=row.drive, d.count==3,
               last.map({ n.batchID == $0+1 }) ?? true, (1...42).contains(n.batchSimMs),
               let reading=brain.step(Drive(food:d[0],threat:d[1],flow:d[2]),render:false,fixedSteps:Int32(n.batchSimMs))
         else { throw Failure("Пропущена или повреждена серия нейронных данных.") }

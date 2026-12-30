@@ -5,7 +5,7 @@ import simd
 final class BrainView: NSView {
     private let pixels = CALayer()
     private let title = NSTextField(labelWithString: "")
-    private let controls = NSTextField(labelWithString: "Яркость · 0–500 Гц   ⇧ + мышь · сдвиг   Двойной щелчок · сброс")
+    private let controls = NSTextField(labelWithString: "Лог. 0–80 Гц · затухание 0,35 с")
     private var backing: CGFloat = 1
     private var pan = CGPoint.zero
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -23,6 +23,21 @@ final class BrainView: NSView {
     private var error: String?
     private var enabled = true
     private var phase = "Готовность"
+    private var renderingRows = [UInt32]()
+    private var highlighted = [Int]()
+    private var logarithmic = true
+    private var persistence = 0.35
+
+    func activityStyle(logarithmic: Bool, persistence: Double, group: [UInt32]) {
+        self.logarithmic = logarithmic
+        self.persistence = persistence
+        let rows = Set(group)
+        highlighted = renderingRows.indices.filter { rows.contains(renderingRows[$0]) }
+        controls.stringValue = (logarithmic ? "Лог. 0–80 Гц" : "Лин. 0–500 Гц") +
+            " · затухание " + String(format:"%.2f с",persistence) +
+            (rows.isEmpty ? "" : " · янтарный: выбранные нейроны")
+        resetActivity()
+    }
 
     init() {
         super.init(frame: .zero)
@@ -59,6 +74,7 @@ final class BrainView: NSView {
         let upper = cloud.positions.reduce(first, simd_max)
         let center = (lower + upper) * 0.5
         radius = max(0.1, simd_length(upper - center))
+        renderingRows = cloud.rows
         points = cloud.positions.map { $0 - center }
         energy = Array(repeating: 0, count: points.count)
         fit()
@@ -91,12 +107,11 @@ final class BrainView: NSView {
 
     func update(_ glow: [Float], elapsed: Double) {
         guard enabled, glow.count == points.count else { return }
-        let decay = Float(exp(-max(0, elapsed) / 0.18))
+        let decay = Float(exp(-max(0, elapsed) / persistence))
         for index in glow.indices {
             let rate = glow[index]
-            // Fixed monotonic compression maintains contrasts above 55 Hz and
-            // does not make low-rate populations brighter when others fall silent.
-            let target: Float = rate.isFinite ? log1p(max(0, rate) / 12) / log1p(500 / 12.0) : 0
+            let hz = rate.isFinite ? max(0,rate) : 0
+            let target: Float = logarithmic ? log1p(hz/2) / log1p(80/2.0) : hz/500
             energy[index] = max(min(1, target), energy[index] * decay)
         }
         drawCloud()
@@ -215,6 +230,10 @@ final class BrainView: NSView {
             for p in [position - 1, position, position + 1, position - width, position + width] {
                 buffer[p] = max(buffer[p], color)
             }
+        }
+        for index in highlighted {
+            let position = projected[index]
+            if position >= 0 { buffer[position - width] = 0x00F2A743 }
         }
         let bytes = buffer.withUnsafeBytes { Data($0) }
         guard let provider = CGDataProvider(data: bytes as CFData),
